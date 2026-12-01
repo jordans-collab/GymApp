@@ -7,9 +7,12 @@
  * investing-game app's pattern: JSON files in DATA_DIR, scrypt password
  * auth, httpOnly cookie sessions, generated PWA icons.
  *
- * Single user: Jordan. No password is seeded anywhere — on first run he
- * sets his own from the login page; only a scrypt hash + salt is stored
- * in DATA_DIR/users.json.
+ * Multi-user: anyone with the link can create their own account
+ * (username + password, scrypt hash + salt in DATA_DIR/users.json) and
+ * gets a fully private data space (DATA_DIR/stores.json, one store per
+ * account). The Gravl data imported before accounts existed sits in an
+ * unclaimed "pool" store; the FIRST account to sign up claims it
+ * atomically. Every later sign-up starts fresh with onboarding.
  *
  * The AI engine lives in ai.js. Without a model key on the server it
  * answers from built-in templates/rules and says so — see ai.js and the
@@ -28,7 +31,7 @@ const PORT = process.env.PORT || 3000;
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const IMPORT_SECRET = process.env.IMPORT_SECRET || '';
 
-const USER_NAME = 'Jordan';
+const POOL = '__pool__'; // owner key for the unclaimed (pre-account) store
 const SESSION_COOKIE = 'wo_session';
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const MIN_PASSWORD_LEN = 6;
@@ -62,14 +65,44 @@ function emptyStore() {
     nextId: { program: 1, workout: 1, adjustment: 1, coachMessage: 1 },
   };
 }
-function loadStore() {
-  const s = readJson(STORE_FILE, null);
-  if (!s || typeof s !== 'object') return emptyStore();
-  return Object.assign(emptyStore(), s);
+const STORES_FILE = path.join(DATA_DIR, 'stores.json');
+const storeOwners = new WeakMap(); // store object -> owner key (POOL or a username key)
+function loadAllStores() {
+  let all = readJson(STORES_FILE, null);
+  if (!all || typeof all !== 'object') {
+    // Migrate the legacy single store.json: it becomes the unclaimed pool.
+    const legacy = readJson(STORE_FILE, null);
+    all = {
+      pool: legacy && typeof legacy === 'object' ? Object.assign(emptyStore(), legacy) : emptyStore(),
+      accounts: {},
+    };
+    writeJson(STORES_FILE, all);
+  }
+  if (!all.pool || typeof all.pool !== 'object') all.pool = emptyStore();
+  if (!all.accounts || typeof all.accounts !== 'object') all.accounts = {};
+  return all;
 }
-function saveStore(s) { writeJson(STORE_FILE, s); }
-if (!fs.existsSync(STORE_FILE)) saveStore(emptyStore());
-if (!fs.existsSync(USERS_FILE)) writeJson(USERS_FILE, { [USER_NAME]: null });
+function loadStore(owner) {
+  const all = loadAllStores();
+  const raw = owner === POOL ? all.pool : all.accounts[owner];
+  const s = Object.assign(emptyStore(), raw && typeof raw === 'object' ? raw : {});
+  storeOwners.set(s, owner);
+  return s;
+}
+function saveStore(s) {
+  const owner = storeOwners.get(s);
+  if (!owner) throw new Error('saveStore: store has no owner (load it with loadStore(owner) first)');
+  const all = loadAllStores();
+  if (owner === POOL) all.pool = s; else all.accounts[owner] = s;
+  writeJson(STORES_FILE, all);
+}
+function deleteAccountStore(owner) {
+  const all = loadAllStores();
+  delete all.accounts[owner];
+  writeJson(STORES_FILE, all);
+}
+loadAllStores(); // trigger legacy migration at boot
+if (!fs.existsSync(USERS_FILE)) writeJson(USERS_FILE, { users: {}, meta: { gravlClaimedBy: null } });
 if (!fs.existsSync(SESSIONS_FILE)) writeJson(SESSIONS_FILE, {});
 
 function activeProgram(store) {
@@ -207,7 +240,25 @@ function verifyPassword(password, record) {
   const stored = Buffer.from(record.hash, 'hex');
   return candidate.length === stored.length && crypto.timingSafeEqual(candidate, stored);
 }
-function loadUsers() { return readJson(USERS_FILE, {}); }
+const USERNAME_RE = /^[A-Za-z0-9_.\-]{3,24}$/;
+function usernameKey(name) { return String(name || '').trim().toLowerCase(); }
+function loadUsers() {
+  const raw = readJson(USERS_FILE, {});
+  if (raw && typeof raw === 'object' && raw.users && typeof raw.users === 'object') {
+    if (!raw.meta || typeof raw.meta !== 'object') raw.meta = { gravlClaimedBy: null };
+    return raw;
+  }
+  // Legacy flat shape { "Jordan": {salt,hash} | null }: keep any account
+  // that actually has a password; a null entry was never an account.
+  const users = {};
+  for (const [name, rec] of Object.entries(raw && typeof raw === 'object' ? raw : {})) {
+    if (rec && rec.hash && rec.salt) {
+      users[usernameKey(name)] = { name: String(name), salt: rec.salt, hash: rec.hash, set_at: rec.set_at || null };
+    }
+  }
+  return { users, meta: { gravlClaimedBy: null } };
+}
+function saveUsers(u) { writeJson(USERS_FILE, u); }
 
 function loadSessions() {
   const all = readJson(SESSIONS_FILE, {});
@@ -219,12 +270,20 @@ function loadSessions() {
   if (pruned) writeJson(SESSIONS_FILE, all);
   return all;
 }
-function createSession() {
+function createSession(userKey) {
   const token = crypto.randomBytes(32).toString('hex');
   const sessions = loadSessions();
-  sessions[token] = { user: USER_NAME, created_at: Date.now(), expires_at: Date.now() + SESSION_TTL_MS };
+  sessions[token] = { user: userKey, created_at: Date.now(), expires_at: Date.now() + SESSION_TTL_MS };
   writeJson(SESSIONS_FILE, sessions);
   return token;
+}
+function destroyUserSessions(userKey) {
+  const sessions = loadSessions();
+  let changed = false;
+  for (const [token, s] of Object.entries(sessions)) {
+    if (s && s.user === userKey) { delete sessions[token]; changed = true; }
+  }
+  if (changed) writeJson(SESSIONS_FILE, sessions);
 }
 function destroySession(token) {
   if (!token) return;
@@ -239,21 +298,51 @@ function parseCookies(req) {
   }
   return out;
 }
-function signedIn(req) {
+function sessionUserKey(req) {
   const token = parseCookies(req)[SESSION_COOKIE];
-  if (!token) return false;
+  if (!token) return null;
   const s = loadSessions()[token];
-  return !!(s && s.user === USER_NAME);
+  if (!s || typeof s.user !== 'string') return null;
+  const key = usernameKey(s.user); // legacy sessions stored the display name
+  const users = loadUsers();
+  return users.users[key] ? key : null;
 }
+function signedIn(req) { return sessionUserKey(req) !== null; }
 function setSessionCookie(res, token) {
   res.cookie(SESSION_COOKIE, token, { httpOnly: true, sameSite: 'lax', path: '/', maxAge: SESSION_TTL_MS });
 }
 function requireAuth(req, res, next) {
-  if (!signedIn(req)) {
+  const key = sessionUserKey(req);
+  if (!key) {
     if (req.path.startsWith('/api/')) return res.status(401).json({ error: 'not signed in' });
     return res.redirect('/login');
   }
+  req.userKey = key;
+  req.userName = loadUsers().users[key].name;
   next();
+}
+
+/* ---------- legacy owner migration --------------------------------------
+ * Pre-upgrade there was exactly one possible account: the single-user
+ * password in the legacy flat users.json. If that account exists (it has
+ * a password), it IS the first account: the pool (its Gravl data,
+ * program, coach history) becomes its store and it holds the Gravl
+ * claim, so nobody signing up later can ever see or claim it. */
+function migrateLegacyOwner() {
+  const users = loadUsers();
+  if (users.meta.gravlClaimedBy) return;
+  const keys = Object.keys(users.users);
+  if (keys.length !== 1) return;
+  const key = keys[0];
+  const all = loadAllStores();
+  const pool = all.pool;
+  if (pool && (pool.profile || (pool.workouts || []).length || (pool.programs || []).length || (pool.prs || []).length)) {
+    all.accounts[key] = pool;
+    all.pool = emptyStore();
+    writeJson(STORES_FILE, all);
+  }
+  users.meta.gravlClaimedBy = key;
+  saveUsers(users);
 }
 
 /* ---------- pages ------------------------------------------------------ */
@@ -268,39 +357,63 @@ app.use(express.static(path.join(__dirname, 'public'), { index: false }));
 
 /* ---------- auth routes ------------------------------------------------- */
 app.get('/api/auth/status', (req, res) => {
+  const key = sessionUserKey(req);
   const users = loadUsers();
   res.json({
-    me: signedIn(req) ? USER_NAME : null,
-    user: { name: USER_NAME, has_password: !!(users[USER_NAME] && users[USER_NAME].hash) },
+    me: key ? users.users[key].name : null,
+    username: key || null,
+    hasAccounts: Object.keys(users.users).length > 0,
+    gravlClaimed: !!users.meta.gravlClaimedBy,
   });
 });
 
-app.post('/api/auth/setup', (req, res) => {
-  const { password } = req.body || {};
+app.post('/api/auth/signup', (req, res) => {
+  const { username, password } = req.body || {};
+  const display = String(username || '').trim();
+  if (!USERNAME_RE.test(display)) {
+    return res.status(400).json({ error: 'username must be 3-24 characters: letters, numbers, _ . -' });
+  }
   if (typeof password !== 'string' || password.length < MIN_PASSWORD_LEN) {
     return res.status(400).json({ error: `password must be at least ${MIN_PASSWORD_LEN} characters` });
   }
+  const key = usernameKey(display);
   const users = loadUsers();
-  if (users[USER_NAME] && users[USER_NAME].hash) {
-    return res.status(409).json({ error: 'password already set — sign in instead' });
+  if (users.users[key]) {
+    return res.status(409).json({ error: 'that username is taken — sign in, or pick another' });
   }
-  users[USER_NAME] = { ...hashPassword(password), set_at: new Date().toISOString() };
-  writeJson(USERS_FILE, users);
-  setSessionCookie(res, createSession());
-  res.json({ ok: true });
+  users.users[key] = { name: display, ...hashPassword(password), set_at: new Date().toISOString() };
+  // Gravl claim: the FIRST account ever registered claims the imported
+  // pool (history, rotation, PRs). Everything here is synchronous, so
+  // two simultaneous first sign-ups cannot both claim it — the second
+  // one sees gravlClaimedBy already set and starts fresh.
+  let claimedGravl = false;
+  if (!users.meta.gravlClaimedBy) {
+    const all = loadAllStores();
+    const pool = all.pool;
+    if (pool && (pool.profile || (pool.workouts || []).length || (pool.programs || []).length || (pool.prs || []).length)) {
+      all.accounts[key] = pool;
+      all.pool = emptyStore();
+      writeJson(STORES_FILE, all);
+      claimedGravl = true;
+    }
+    users.meta.gravlClaimedBy = key;
+  }
+  saveUsers(users);
+  setSessionCookie(res, createSession(key));
+  res.json({ ok: true, username: display, claimedGravl });
 });
 
 app.post('/api/auth/login', (req, res) => {
-  const { password } = req.body || {};
+  const { username, password } = req.body || {};
   const users = loadUsers();
-  if (!users[USER_NAME] || !users[USER_NAME].hash) {
-    return res.status(409).json({ error: 'no password set yet — set one first' });
-  }
-  if (typeof password !== 'string' || !verifyPassword(password, users[USER_NAME])) {
+  const key = usernameKey(username);
+  const rec = users.users[key];
+  if (!rec) return res.status(401).json({ error: 'no account with that username' });
+  if (typeof password !== 'string' || !verifyPassword(password, rec)) {
     return res.status(401).json({ error: 'wrong password' });
   }
-  setSessionCookie(res, createSession());
-  res.json({ ok: true });
+  setSessionCookie(res, createSession(key));
+  res.json({ ok: true, username: rec.name });
 });
 
 app.post('/api/auth/logout', (req, res) => {
@@ -315,17 +428,32 @@ app.post('/api/auth/change-password', requireAuth, (req, res) => {
     return res.status(400).json({ error: `new password must be at least ${MIN_PASSWORD_LEN} characters` });
   }
   const users = loadUsers();
-  if (typeof current_password !== 'string' || !verifyPassword(current_password, users[USER_NAME])) {
+  if (typeof current_password !== 'string' || !verifyPassword(current_password, users.users[req.userKey])) {
     return res.status(401).json({ error: 'current password is wrong' });
   }
-  users[USER_NAME] = { ...hashPassword(new_password), set_at: new Date().toISOString() };
-  writeJson(USERS_FILE, users);
+  users.users[req.userKey] = { ...users.users[req.userKey], ...hashPassword(new_password), set_at: new Date().toISOString() };
+  saveUsers(users);
+  res.json({ ok: true });
+});
+
+app.post('/api/auth/delete-account', requireAuth, (req, res) => {
+  const { password } = req.body || {};
+  const users = loadUsers();
+  if (typeof password !== 'string' || !verifyPassword(password, users.users[req.userKey])) {
+    return res.status(401).json({ error: 'password is wrong — account not deleted' });
+  }
+  delete users.users[req.userKey];
+  if (users.meta.gravlClaimedBy === req.userKey) users.meta.gravlClaimedBy = null;
+  saveUsers(users);
+  deleteAccountStore(req.userKey);
+  destroyUserSessions(req.userKey);
+  res.clearCookie(SESSION_COOKIE, { path: '/' });
   res.json({ ok: true });
 });
 
 /* ---------- app routes (the Space's actions, 1:1) ----------------------- */
 app.get('/api/bootstrap', requireAuth, (req, res) => {
-  res.json(bootstrap(loadStore()));
+  res.json(bootstrap(loadStore(req.userKey)));
 });
 
 function validOnboarding(b) {
@@ -361,7 +489,7 @@ app.post('/api/onboarding', requireAuth, async (req, res) => {
   } catch (e) {
     return res.status(502).json({ error: `program generation failed: ${e.message}` });
   }
-  const store = loadStore();
+  const store = loadStore(req.userKey);
   const now = new Date().toISOString();
   store.profile = {
     goal: args.goal, experience: args.experience, daysPerWeek: args.daysPerWeek,
@@ -380,7 +508,7 @@ app.post('/api/onboarding', requireAuth, async (req, res) => {
 
 app.post('/api/regenerate', requireAuth, async (req, res) => {
   const steer = typeof (req.body || {}).steer === 'string' ? req.body.steer.slice(0, 500) : '';
-  const store0 = loadStore();
+  const store0 = loadStore(req.userKey);
   if (!store0.profile) return res.status(400).json({ error: 'Complete onboarding first.' });
   const recent = store0.workouts.filter(w => w.status === 'completed').slice(-4).reverse();
   const history = recent.map(w => `${w.title} — ${perfSummary(w)}`).join('\n\n') || 'No completed workouts yet.';
@@ -390,7 +518,7 @@ app.post('/api/regenerate', requireAuth, async (req, res) => {
   } catch (e) {
     return res.status(502).json({ error: `program generation failed: ${e.message}` });
   }
-  const store = loadStore();
+  const store = loadStore(req.userKey);
   const prog = await installProgram(store, gen.program, gen.source);
   saveStore(store);
   res.json({ ok: true, programName: prog.name });
@@ -399,7 +527,7 @@ app.post('/api/regenerate', requireAuth, async (req, res) => {
 function findWorkout(store, id) { return store.workouts.find(w => w.id === Number(id)) || null; }
 
 app.post('/api/workouts/:id/start', requireAuth, (req, res) => {
-  const store = loadStore();
+  const store = loadStore(req.userKey);
   const w = findWorkout(store, req.params.id);
   if (!w) return res.status(404).json({ error: 'Workout not found.' });
   for (const x of store.workouts) if (x.status === 'active') x.status = 'planned';
@@ -409,7 +537,7 @@ app.post('/api/workouts/:id/start', requireAuth, (req, res) => {
 });
 
 app.post('/api/workouts/:id/update', requireAuth, (req, res) => {
-  const store = loadStore();
+  const store = loadStore(req.userKey);
   const w = findWorkout(store, req.params.id);
   if (!w) return res.status(404).json({ error: 'Workout not found.' });
   if (typeof (req.body || {}).exercisesJson !== 'string') return res.status(400).json({ error: 'exercisesJson is required' });
@@ -420,7 +548,7 @@ app.post('/api/workouts/:id/update', requireAuth, (req, res) => {
 
 app.post('/api/workouts/:id/complete', requireAuth, async (req, res) => {
   const durationSec = Number.isInteger((req.body || {}).durationSec) ? Math.min(86400, Math.max(0, req.body.durationSec)) : 0;
-  const store = loadStore();
+  const store = loadStore(req.userKey);
   const workout = findWorkout(store, req.params.id);
   if (!workout) return res.status(404).json({ error: 'Workout not found.' });
   workout.status = 'completed';
@@ -488,7 +616,7 @@ app.post('/api/workouts/:id/complete', requireAuth, async (req, res) => {
 });
 
 app.post('/api/workouts/:id/skip', requireAuth, (req, res) => {
-  const store = loadStore();
+  const store = loadStore(req.userKey);
   const w = findWorkout(store, req.params.id);
   if (!w) return res.status(404).json({ error: 'Workout not found.' });
   w.status = 'skipped';
@@ -497,7 +625,8 @@ app.post('/api/workouts/:id/skip', requireAuth, (req, res) => {
 });
 
 app.delete('/api/workouts/:id', requireAuth, (req, res) => {
-  const store = loadStore();
+  const store = loadStore(req.userKey);
+  if (!findWorkout(store, req.params.id)) return res.status(404).json({ error: 'Workout not found.' });
   store.workouts = store.workouts.filter(w => w.id !== Number(req.params.id));
   saveStore(store);
   res.json({ ok: true });
@@ -508,7 +637,7 @@ app.post('/api/coach/send', requireAuth, async (req, res) => {
   if (typeof content !== 'string' || content.length < 1 || content.length > 2000) {
     return res.status(400).json({ error: 'content must be 1-2000 characters' });
   }
-  const store = loadStore();
+  const store = loadStore(req.userKey);
   store.coachMessages.push({
     id: store.nextId.coachMessage++, role: 'user', content, suggestionJson: '', applied: 0,
     createdAt: new Date().toISOString(),
@@ -550,7 +679,7 @@ app.post('/api/coach/send', requireAuth, async (req, res) => {
 });
 
 app.post('/api/coach/apply', requireAuth, (req, res) => {
-  const store = loadStore();
+  const store = loadStore(req.userKey);
   const msg = store.coachMessages.find(m => m.id === Number((req.body || {}).messageId));
   if (!msg || !msg.suggestionJson) return res.status(400).json({ error: 'No suggestion on that message.' });
   const s = safeParse(msg.suggestionJson, { workoutId: 0, exercises: [] });
@@ -569,7 +698,7 @@ app.post('/api/substitutions', requireAuth, async (req, res) => {
   if (typeof b.exerciseName !== 'string' || !b.exerciseName || typeof b.reason !== 'string' || !b.reason || b.reason.length > 300) {
     return res.status(400).json({ error: 'exerciseName and a short reason are required' });
   }
-  const store = loadStore();
+  const store = loadStore(req.userKey);
   try {
     const result = await ai.substitutions({
       exerciseName: b.exerciseName,
@@ -587,7 +716,7 @@ app.post('/api/substitutions', requireAuth, async (req, res) => {
 
 app.post('/api/replace-exercise', requireAuth, (req, res) => {
   const b = req.body || {};
-  const store = loadStore();
+  const store = loadStore(req.userKey);
   const w = findWorkout(store, b.workoutId);
   if (!w) return res.status(404).json({ error: 'Workout not found.' });
   const exs = safeParse(w.exercisesJson, []);
@@ -612,6 +741,7 @@ app.post('/api/replace-exercise', requireAuth, (req, res) => {
 
 app.post('/api/reset', requireAuth, (req, res) => {
   const store = emptyStore();
+  storeOwners.set(store, req.userKey);
   saveStore(store);
   res.json({ ok: true });
 });
@@ -632,6 +762,14 @@ function importAllowed(req) {
   if (signedIn(req)) return true;
   if (IMPORT_SECRET && req.get('x-import-secret') === IMPORT_SECRET) return true;
   return false;
+}
+// Where an import lands: a signed-in user imports into their own space;
+// a secret-door import lands with the Gravl claim owner, or in the
+// unclaimed pool if nobody has registered yet.
+function importOwner(req) {
+  const key = sessionUserKey(req);
+  if (key) return key;
+  return loadUsers().meta.gravlClaimedBy || POOL;
 }
 
 function validPlannedExercise(e) {
@@ -767,7 +905,7 @@ app.post('/api/import', (req, res) => {
     }
     return res.status(401).json({ error: 'not authorized to import' });
   }
-  const store = loadStore();
+  const store = loadStore(importOwner(req));
   try {
     const counts = applyImport(store, req.body);
     saveStore(store);
@@ -794,7 +932,7 @@ app.post('/api/import/gravl-csv', express.text({ type: 'text/csv', limit: '10mb'
   } catch (e) {
     return res.status(400).json({ error: e.message });
   }
-  const store = loadStore();
+  const store = loadStore(importOwner(req));
   try {
     const counts = applyImport(store, {
       profileDerived: parsed.profile,
@@ -815,7 +953,7 @@ app.post('/api/import/gravl-csv', express.text({ type: 'text/csv', limit: '10mb'
 (function seedImport() {
   const file = path.join(DATA_DIR, 'import.json');
   if (!fs.existsSync(file)) return;
-  const store = loadStore();
+  const store = loadStore(POOL);
   if (store.profile) return;
   try {
     const counts = applyImport(store, readJson(file, null));
@@ -832,7 +970,7 @@ app.post('/api/import/gravl-csv', express.text({ type: 'text/csv', limit: '10mb'
 (function seedGravl() {
   const file = path.join(DATA_DIR, 'gravl.csv');
   if (!fs.existsSync(file)) return;
-  const store = loadStore();
+  const store = loadStore(POOL);
   if (store.workouts.length) return;
   try {
     const parsed = parseGravlCsv(fs.readFileSync(file, 'utf8'));
@@ -946,6 +1084,8 @@ app.get('/sw.js', (req, res) => {
   res.set('Content-Type', 'application/javascript').set('Cache-Control', 'no-cache');
   res.sendFile(path.join(__dirname, 'public', 'sw.js'));
 });
+
+migrateLegacyOwner();
 
 app.listen(PORT, () => {
   const s = ai.aiStatus();

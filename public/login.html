@@ -18,12 +18,12 @@
 <div class="login-wrap">
   <p class="kicker">AI-built program</p>
   <h1 class="h1">Workout</h1>
-  <p class="dim" style="margin:8px 0 20px">Your program, your logbook, your coach. Sign in.</p>
+  <p class="dim" style="margin:8px 0 20px">Your program, your logbook, your coach. Sign in — or create your own account.</p>
 
   <div id="card"></div>
 
-  <p class="dim" style="font-size:13px; text-align:center; margin-top:22px; line-height:1.5">First time here? If the card says <b>“set your password,”</b> this is your one-time
-  setup — pick a password, and from then on it's yours alone. Nobody else can reset it from this page.</p>
+  <p class="dim" style="font-size:13px; text-align:center; margin-top:22px; line-height:1.5">Every account is its own private space — your workouts, program, and records
+  are yours alone and nobody else can see them.</p>
 </div>
 
 <script>
@@ -35,42 +35,58 @@ function el(tag, cls, text) {
   if (text != null) e.textContent = text;
   return e;
 }
+function input(type, placeholder, autocomplete) {
+  const i = document.createElement('input');
+  i.type = type; i.placeholder = placeholder; i.autocomplete = autocomplete;
+  return i;
+}
 
-function render(hasPassword) {
+function render(mode) {
   card.innerHTML = '';
   const c = el('div', 'login-card');
-  c.appendChild(el('h2', null, 'Jordan'));
   const msg = el('div', 'login-err');
 
-  if (!hasPassword) {
-    c.appendChild(el('p', null, 'No password yet. Set yours now — this door closes once it\'s set.'));
-    const pw = document.createElement('input'); pw.type = 'password'; pw.placeholder = 'New password (6+ characters)'; pw.autocomplete = 'new-password';
-    const pw2 = document.createElement('input'); pw2.type = 'password'; pw2.placeholder = 'Type it again'; pw2.autocomplete = 'new-password';
-    c.appendChild(el('label', null, 'Set your password')); c.appendChild(pw);
+  const tabs = el('div', 'row');
+  tabs.style.gap = '8px';
+  tabs.style.marginBottom = '14px';
+  const signInTab = el('button', mode === 'signin' ? 'login-go' : 'btn-soft', 'Sign in');
+  const signUpTab = el('button', mode === 'signup' ? 'login-go' : 'btn-soft', 'Create account');
+  signInTab.style.flex = '1'; signUpTab.style.flex = '1';
+  signInTab.onclick = () => render('signin');
+  signUpTab.onclick = () => render('signup');
+  tabs.append(signInTab, signUpTab);
+  c.appendChild(tabs);
+
+  const user = input('text', 'Username', mode === 'signup' ? 'username' : 'username');
+  user.autocapitalize = 'none'; user.autocorrect = 'off'; user.spellcheck = false;
+  c.appendChild(el('label', null, 'Username')); c.appendChild(user);
+  const pw = input('password', mode === 'signup' ? 'Password (6+ characters)' : 'Your password', mode === 'signup' ? 'new-password' : 'current-password');
+  c.appendChild(el('label', null, 'Password')); c.appendChild(pw);
+
+  if (mode === 'signup') {
+    const pw2 = input('password', 'Type it again', 'new-password');
     c.appendChild(el('label', null, 'Confirm it')); c.appendChild(pw2);
-    const btn = el('button', 'login-go', 'Set my password & sign in');
+    const btn = el('button', 'login-go', 'Create my account & sign in');
     btn.onclick = async () => {
       msg.textContent = '';
       if (pw.value !== pw2.value) { msg.textContent = 'The two passwords don\'t match.'; return; }
-      const r = await fetch('/api/auth/setup', {
+      const r = await fetch('/api/auth/signup', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: pw.value }),
+        body: JSON.stringify({ username: user.value, password: pw.value }),
       });
       const d = await r.json().catch(() => ({}));
       if (r.ok) location.href = '/';
-      else { msg.textContent = d.error || 'Something went wrong.'; if (r.status === 409) init(); }
+      else msg.textContent = d.error || 'Something went wrong.';
     };
+    pw2.addEventListener('keydown', e => { if (e.key === 'Enter') btn.click(); });
     c.appendChild(btn);
   } else {
-    c.appendChild(el('p', null, 'Password is set. Sign in to train.'));
-    const pw = document.createElement('input'); pw.type = 'password'; pw.placeholder = 'Your password'; pw.autocomplete = 'current-password';
-    c.appendChild(el('label', null, 'Password')); c.appendChild(pw);
     const btn = el('button', 'login-go', 'Sign in');
     btn.onclick = async () => {
       msg.textContent = '';
       const r = await fetch('/api/auth/login', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: pw.value }),
+        body: JSON.stringify({ username: user.value, password: pw.value }),
       });
       const d = await r.json().catch(() => ({}));
       if (r.ok) location.href = '/';
@@ -87,7 +103,7 @@ async function init() {
   const r = await fetch('/api/auth/status');
   const d = await r.json();
   if (d.me) { location.href = '/'; return; }
-  render(d.user.has_password);
+  render(d.hasAccounts ? 'signin' : 'signup');
 }
 
 init();

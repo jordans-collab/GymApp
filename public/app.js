@@ -33,6 +33,7 @@ const api = {
   getSubstitutions: (a) => api.call('/api/substitutions', { method: 'POST', body: a }),
   replaceExercise: (a) => api.call('/api/replace-exercise', { method: 'POST', body: a }),
   resetAll: () => api.call('/api/reset', { method: 'POST', body: {} }),
+  logout: () => api.call('/api/auth/logout', { method: 'POST', body: {} }),
 };
 
 /* ---------- tiny DOM helpers ---------- */
@@ -736,7 +737,11 @@ function render() {
         h('button', {
           type: 'button', class: state.tab === t ? 'on' : '', 'aria-current': state.tab === t ? 'page' : null,
           onclick: () => { state.tab = t; render(); window.scrollTo(0, 0); },
-        }, label))));
+        }, label)),
+      h('button', {
+        type: 'button', 'aria-label': 'Sign out',
+        onclick: async () => { try { await api.logout(); } catch { /* session gone either way */ } location.href = '/login'; },
+      }, 'Sign out')));
   $app.replaceChildren(main, nav);
 }
 

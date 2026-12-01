@@ -77,13 +77,13 @@ console.log('— core flow (onboarding → log → adapt → history) —');
     check('bootstrap requires sign-in', r.status === 401);
 
     r = await api('GET', '/api/auth/status');
-    check('auth status: no password yet', r.json.user.has_password === false && r.json.me === null);
+    check('auth status: no accounts yet', r.json.hasAccounts === false && r.json.me === null);
 
-    r = await api('POST', '/api/auth/setup', { password: 'test-pass-1' });
-    check('first-run password set', r.status === 200 && r.json.ok === true);
+    r = await api('POST', '/api/auth/signup', { username: 'jordan', password: 'test-pass-1' });
+    check('sign-up creates the account and signs in', r.status === 200 && r.json.ok === true && r.json.username === 'jordan');
 
-    r = await api('POST', '/api/auth/setup', { password: 'second-try' });
-    check('password door closes once set', r.status === 409);
+    r = await api('POST', '/api/auth/signup', { username: 'Jordan', password: 'second-try' });
+    check('duplicate username refused (case-insensitive)', r.status === 409);
 
     r = await api('GET', '/api/bootstrap');
     check('fresh bootstrap is empty', r.json.profile === null && r.json.program === null && r.json.workouts.length === 0);
@@ -157,7 +157,7 @@ console.log('— JSON import (sample Gravl-shaped payload) —');
   const { proc, base } = await boot(18742, tmp('import'));
   const api = client(base);
   try {
-    await api('POST', '/api/auth/setup', { password: 'test-pass-1' });
+    await api('POST', '/api/auth/signup', { username: 'jordan', password: 'test-pass-1' });
     const sample = JSON.parse(fs.readFileSync(path.join(ROOT, 'tests', 'fixtures', 'sample-import.json'), 'utf8'));
     let r = await api('POST', '/api/import', sample);
     check('import accepted', r.status === 200 && r.json.imported.program === 'Sample Imported Program', JSON.stringify(r.json));
@@ -184,7 +184,7 @@ console.log('— real Gravl CSV export —');
   const { proc, base } = await boot(18743, tmp('gravl'));
   const api = client(base);
   try {
-    await api('POST', '/api/auth/setup', { password: 'test-pass-1' });
+    await api('POST', '/api/auth/signup', { username: 'jordan', password: 'test-pass-1' });
     let r = await api('POST', '/api/import/gravl-csv', csvText, { 'Content-Type': 'text/csv' });
     check('CSV import accepted', r.status === 200, JSON.stringify(r.json).slice(0, 300));
     check('stats: 1,373 set rows', r.json.stats.setRows === 1373, JSON.stringify(r.json.stats));
@@ -243,7 +243,7 @@ console.log('— boot seed loader —');
   const { proc, base } = await boot(18744, dir);
   const api = client(base);
   try {
-    await api('POST', '/api/auth/setup', { password: 'test-pass-1' });
+    await api('POST', '/api/auth/signup', { username: 'jordan', password: 'test-pass-1' });
     const r = await api('GET', '/api/bootstrap');
     check('seed loader loaded 75 sessions at boot', r.json.workouts.filter(w => w.status === 'completed').length === 75);
     check('seed file renamed after applying', fs.existsSync(path.join(dir, 'gravl.applied.csv')) && !fs.existsSync(path.join(dir, 'gravl.csv')));
@@ -272,6 +272,118 @@ console.log('— PWA shell —');
     check('home bounces to login when signed out', r.status === 200 && (await r.text()).includes('Sign In — Workout'));
   } finally { proc.kill(); }
 }
+
+/* =============== 6. multi-user: Gravl claim + isolation =============== */
+console.log('— multi-user (first sign-up claims Gravl, everyone else fresh + private) —');
+{
+  const { proc, base } = await boot(18746, tmp('multi'), { IMPORT_SECRET: 'test-secret' });
+  const a = client(base);
+  const b = client(base);
+  try {
+    const csvText = fs.readFileSync(REAL_CSV, 'utf8');
+    let r = await a('POST', '/api/import/gravl-csv', csvText, { 'Content-Type': 'text/csv', 'x-import-secret': 'test-secret' });
+    check('secret import lands in the unclaimed pool', r.status === 200 && r.json.imported.history === 75, JSON.stringify(r.json).slice(0, 200));
+
+    r = await a('POST', '/api/auth/signup', { username: 'firstlifter', password: 'first-pass-1' });
+    check('first sign-up claims the Gravl data', r.status === 200 && r.json.claimedGravl === true, JSON.stringify(r.json));
+    r = await a('GET', '/api/bootstrap');
+    check('first account sees all 75 sessions', r.json.workouts.filter(w => w.status === 'completed').length === 75);
+    check('first account sees the PRs', r.json.prs.some(p => p.exercise === 'Leg Press' && p.weight === 850));
+    const aWorkoutId = r.json.workouts[0].id;
+
+    r = await b('POST', '/api/auth/signup', { username: 'secondlifter', password: 'second-pass-1' });
+    check('second sign-up does NOT claim Gravl', r.status === 200 && r.json.claimedGravl === false, JSON.stringify(r.json));
+    r = await b('GET', '/api/bootstrap');
+    check('second account starts fresh (onboarding)', r.json.profile === null && r.json.program === null && r.json.workouts.length === 0);
+    check('second account has no PRs or exercise history', r.json.prs.length === 0 && Object.keys(r.json.exerciseHistory).length === 0);
+
+    r = await b('POST', `/api/workouts/${aWorkoutId}/start`, {});
+    check("second account cannot start the first account's workout", r.status === 404);
+    r = await b('POST', `/api/workouts/${aWorkoutId}/update`, { exercisesJson: '[]' });
+    check("second account cannot edit the first account's workout", r.status === 404);
+    r = await b('DELETE', `/api/workouts/${aWorkoutId}`);
+    check("second account cannot delete the first account's workout", r.status === 404);
+
+    const c = client(base);
+    r = await c('POST', '/api/auth/login', { username: 'firstlifter', password: 'wrong-pass' });
+    check('wrong-password sign-in fails', r.status === 401);
+    r = await c('POST', '/api/auth/login', { username: 'nosuchuser', password: 'first-pass-1' });
+    check('unknown-username sign-in fails', r.status === 401);
+    r = await c('POST', '/api/auth/login', { username: 'FirstLifter', password: 'first-pass-1' });
+    check('sign-in works with any username casing', r.status === 200 && r.json.username === 'firstlifter');
+
+    r = await b('POST', '/api/auth/logout', {});
+    check('sign-out works', r.status === 200);
+    r = await b('GET', '/api/bootstrap');
+    check('signed-out bootstrap is refused', r.status === 401);
+    r = await b('POST', '/api/auth/login', { username: 'secondlifter', password: 'second-pass-1' });
+    check('second account signs back in', r.status === 200);
+    r = await b('GET', '/api/bootstrap');
+    check('second account still fresh after re-sign-in', r.json.workouts.length === 0);
+
+    r = await a('GET', '/api/bootstrap');
+    check("first account's data untouched by all of it", r.json.workouts.filter(w => w.status === 'completed').length === 75);
+  } finally { proc.kill(); }
+}
+
+/* =============== 7. legacy migration: claimed single-user account =============== */
+console.log('— legacy migration (existing password + data carry over, nothing lost) —');
+{
+  const crypto = await import('node:crypto');
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync('legacy-pass-1', salt, 64).toString('hex');
+  const dir = tmp('legacy');
+  fs.writeFileSync(path.join(dir, 'users.json'), JSON.stringify({ Jordan: { salt, hash, set_at: '2026-12-01T00:00:00.000Z' } }));
+  fs.writeFileSync(path.join(dir, 'store.json'), JSON.stringify({
+    profile: { goal: 'Get stronger', experience: 'Advanced — 3+ years', daysPerWeek: 4, equipment: ['Barbell & rack'], limitations: '', sessionMinutes: 60, createdAt: '2026-11-01T00:00:00.000Z', updatedAt: '2026-11-01T00:00:00.000Z' },
+    programs: [{ id: 1, name: 'Legacy Program', summary: 's', rationale: 'r', weeklySplit: 'w', progressionRule: 'p', structureJson: '[]', isActive: 1, source: 'import', createdAt: '2026-11-01T00:00:00.000Z' }],
+    workouts: [{ id: 1, programId: 1, title: 'Legacy Session', focus: 'Pull', dayLabel: 'Day 1', status: 'completed', exercisesJson: '[]', aiNote: '', scheduledFor: '2026-11-20', durationSec: 3600, createdAt: '2026-11-20T00:00:00.000Z', completedAt: '2026-11-20T01:00:00.000Z' }],
+    adjustments: [],
+    coachMessages: [{ id: 1, role: 'assistant', content: 'saved coach note from before the upgrade', suggestionJson: '', applied: 0, createdAt: '2026-11-20T01:00:00.000Z' }],
+    prs: [{ exercise: 'Deadlift', weight: 495, reps: 5, date: '2026-11-01' }],
+    exerciseHistory: { Deadlift: { sessions: 9, lastDate: '2026-11-20', lastTopWeight: 495, lastSets: [], maxWeight: 495 } },
+    nextId: { program: 2, workout: 2, adjustment: 1, coachMessage: 2 },
+  }));
+  fs.writeFileSync(path.join(dir, 'sessions.json'), JSON.stringify({
+    legacytoken: { user: 'Jordan', created_at: Date.now(), expires_at: Date.now() + 3600000 },
+  }));
+
+  const { proc, base } = await boot(18747, dir);
+  const api = client(base);
+  try {
+    let r = await api('GET', '/api/auth/status');
+    check('migration: account exists and holds the claim', r.json.hasAccounts === true && r.json.gravlClaimed === true, JSON.stringify(r.json));
+
+    // His pre-upgrade session (user stored as the display name) still works.
+    const sessRes = await fetch(`${base}/api/bootstrap`, { headers: { Cookie: 'wo_session=legacytoken' } });
+    const sessJson = await sessRes.json();
+    check('migration: pre-upgrade session still signed in', sessRes.status === 200 && sessJson.profile && sessJson.profile.goal === 'Get stronger');
+
+    const stranger = client(base);
+    r = await stranger('POST', '/api/auth/login', { username: 'jordan', password: 'not-the-password' });
+    check('migration: wrong password still fails', r.status === 401);
+
+    r = await api('POST', '/api/auth/login', { username: 'jordan', password: 'legacy-pass-1' });
+    check('migration: the SAME password signs in', r.status === 200 && r.json.username === 'Jordan', JSON.stringify(r.json));
+
+    r = await api('GET', '/api/bootstrap');
+    check('migration: profile intact', r.json.profile && r.json.profile.goal === 'Get stronger');
+    check('migration: program intact', r.json.program && r.json.program.name === 'Legacy Program');
+    check('migration: workout history intact', r.json.workouts.filter(w => w.status === 'completed').length === 1 && r.json.workouts[0].title === 'Legacy Session');
+    check('migration: coach history intact', r.json.coachMessages.length === 1 && /saved coach note/.test(r.json.coachMessages[0].content));
+    check('migration: PRs intact', r.json.prs.some(p => p.exercise === 'Deadlift' && p.weight === 495));
+
+    const stores = JSON.parse(fs.readFileSync(path.join(dir, 'stores.json'), 'utf8'));
+    check('migration: data moved under the owner account, pool empty',
+      stores.accounts.jordan.workouts.length === 1 && stores.pool.workouts.length === 0);
+
+    r = await stranger('POST', '/api/auth/signup', { username: 'newbie', password: 'newbie-pass-1' });
+    check('migration: later sign-up cannot claim his data', r.status === 200 && r.json.claimedGravl === false);
+    r = await stranger('GET', '/api/bootstrap');
+    check('migration: later sign-up starts empty', r.json.workouts.length === 0 && r.json.prs.length === 0);
+  } finally { proc.kill(); }
+}
+
 
 console.log(failures ? `\n${failures} FAILURE(S)` : '\nALL GREEN');
 process.exit(failures ? 1 : 0);
