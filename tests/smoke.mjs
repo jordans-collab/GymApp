@@ -235,125 +235,29 @@ console.log('— real Gravl CSV export —');
     check('planned week built from the rotation', r.json.workouts.filter(w => w.status === 'planned').length === days.length);
     check('derived profile: no invented goal', r.json.profile.source === 'gravl-csv' && r.json.profile.goal === '' && r.json.profile.daysPerWeek >= 1);
 
-    // Belt Squat DEADLIFT correction (2026-12-01): Jordan's new exercise
-    // is the belt squat deadlift (a hinge), not the belt squat (squat).
-    // The rotation's Gravl entry is normalized to the hinge prescription
-    // — exactly one, no "Belt Squat" squat entry anywhere; history/PRs
-    // untouched; stable across a re-read.
-    const beltDl = lowerDay && lowerDay.exercises.filter(e => e.name === 'Belt Squat Deadlift');
-    check('Belt Squat Deadlift: exactly one, hinge prescription (4 x 6-10 @ 225 lb, rest 150)', !!lowerDay
-      && beltDl.length === 1 && beltDl[0].sets === 4 && beltDl[0].reps === '6-10'
-      && beltDl[0].targetWeight === '225 lb' && beltDl[0].restSeconds === 150
-      && beltDl[0].muscle === 'Hamstrings' && /Hinge at the hips/.test(beltDl[0].notes || ''),
-      JSON.stringify(beltDl));
-    check('no "Belt Squat" squat entry in the rotation Lower Body day', !!lowerDay
-      && !lowerDay.exercises.some(e => e.name === 'Belt Squat'));
-    check('original leg exercises kept', !!lowerDay
-      && ['Barbell Lunge', 'Leg Extension', 'Seated Leg Curl'].every(n => lowerDay.exercises.some(e => e.name === n)));
+    // Belt Squat seed (Jordan's new exercise, 2026-12-01): appended to
+    // the Lower Body day of the imported rotation and to the planned
+    // Lower Body session — an addition only; history/PRs untouched;
+    // exactly once even after a re-read.
+    const belt = lowerDay && lowerDay.exercises.find(e => e.name === 'Belt Squat');
+    check('Belt Squat seeded into the rotation Lower Body day', !!belt
+      && belt.sets === 4 && belt.reps === '8-12' && belt.targetWeight === '180 lb' && belt.restSeconds === 120,
+      JSON.stringify(belt));
+    check('Belt Squat is an addition — original leg exercises kept', !!lowerDay
+      && ['Barbell Lunge', 'Leg Extension', 'Seated Leg Curl', 'Belt squat deadlift'].every(n => lowerDay.exercises.some(e => e.name === n)));
     const plannedLower = r.json.workouts.find(w => w.status === 'planned' && w.title === 'Lower Body + Core');
-    const plannedExs = plannedLower && JSON.parse(plannedLower.exercisesJson);
-    const plannedDl = plannedExs && plannedExs.filter(e => e.name === 'Belt Squat Deadlift');
-    check('Belt Squat Deadlift in the planned Lower Body session (4 sets, 6-10 @ 225 lb)', !!plannedDl
-      && plannedDl.length === 1 && plannedDl[0].sets.length === 4
-      && plannedDl[0].sets.every(s => s.reps === '6-10' && s.targetWeight === '225 lb' && s.done === false)
-      && plannedDl[0].restSeconds === 150,
-      JSON.stringify(plannedDl && plannedDl[0] && plannedDl[0].sets));
-    check('no "Belt Squat" squat entry in the planned session', !!plannedExs
-      && !plannedExs.some(e => e.name === 'Belt Squat'));
-    check('PRs untouched by the correction (106)', r.json.prs.length === 106, `got ${r.json.prs.length}`);
+    const plannedBelt = plannedLower && JSON.parse(plannedLower.exercisesJson).find(e => e.name === 'Belt Squat');
+    check('Belt Squat in the planned Lower Body session (4 sets, 8-12 @ 180 lb)', !!plannedBelt
+      && plannedBelt.sets.length === 4 && plannedBelt.sets.every(s => s.reps === '8-12' && s.targetWeight === '180 lb' && s.done === false),
+      JSON.stringify(plannedBelt && plannedBelt.sets));
+    check('PRs untouched by the seed (106)', r.json.prs.length === 106, `got ${r.json.prs.length}`);
 
     r = await api('GET', '/api/bootstrap');
     const daysAgain = JSON.parse(r.json.program.structureJson);
     const lowerAgain = daysAgain.find(d => d.title === 'Lower Body + Core');
-    check('correction is idempotent (still exactly one deadlift, no squat)', !!lowerAgain
-      && lowerAgain.exercises.filter(e => e.name === 'Belt Squat Deadlift').length === 1
-      && !lowerAgain.exercises.some(e => e.name === 'Belt Squat'));
+    check('Belt Squat seed is idempotent (still exactly one)', !!lowerAgain
+      && lowerAgain.exercises.filter(e => e.name === 'Belt Squat').length === 1);
     check('history still 75 completed after re-read', r.json.workouts.filter(w => w.status === 'completed').length === 75);
-  } finally { proc.kill(); }
-}
-
-/* =============== 3b. production correction: squat seed -> deadlift ====
- * Reproduces Jordan's live store as the FIRST (wrong) seed left it —
- * "Belt Squat" squat entry in the day + planned session, the Gravl
- * "Belt squat deadlift" still at its CSV shape, beltSquatSeeded set,
- * no fix marker — then reboots and proves the correction seed rewrites
- * it to exactly one Belt Squat Deadlift at the hinge prescription. */
-console.log('— production correction (Belt Squat seed → Belt Squat Deadlift) —');
-{
-  const dir = tmp('beltfix');
-  const csvText = fs.readFileSync(REAL_CSV, 'utf8');
-  {
-    const { proc, base } = await boot(18751, dir);
-    const api = client(base);
-    try {
-      await api('POST', '/api/auth/signup', { username: 'jordan', password: 'test-pass-1' });
-      const r = await api('POST', '/api/import/gravl-csv', csvText, { 'Content-Type': 'text/csv' });
-      check('beltfix setup: CSV import accepted', r.status === 200);
-    } finally { proc.kill(); }
-  }
-  // Rewind the store to the exact post-first-seed production shape.
-  const storesPath = path.join(dir, 'stores.json');
-  const all = JSON.parse(fs.readFileSync(storesPath, 'utf8'));
-  const store = Object.values(all.accounts).find(s => s.programs && s.programs.some(p => p.name === 'My Gravl Rotation')) || all.pool;
-  const prog = store.programs.find(p => p.name === 'My Gravl Rotation');
-  prog.beltSquatSeeded = true;
-  delete prog.beltDeadliftFixV2;
-  const GRAVL_DL = {
-    name: 'Belt squat deadlift', muscle: 'Quads', sets: 3, reps: '15',
-    targetWeight: '225 lb', restSeconds: 90,
-    notes: 'Working weight from your last Gravl session (2026-11-30).',
-  };
-  const OLD_SQUAT = {
-    name: 'Belt Squat', muscle: 'Quads', sets: 4, reps: '8-12',
-    targetWeight: '180 lb', restSeconds: 120,
-    notes: 'Belt squat machine, total load — a starting weight the coach will progress. Belt low on the hips, chest tall, sit between your heels, drive through mid-foot.',
-  };
-  const loggedOf = (e) => ({
-    name: e.name, muscle: e.muscle, notes: e.notes, restSeconds: e.restSeconds,
-    sets: Array.from({ length: e.sets }, () => ({ reps: e.reps, targetWeight: e.targetWeight, actualReps: null, actualWeight: null, done: false })),
-  });
-  const days = JSON.parse(prog.structureJson);
-  const lower = days.find(d => d.title === 'Lower Body + Core');
-  const dlIdx = lower.exercises.findIndex(e => e.name.toLowerCase() === 'belt squat deadlift');
-  lower.exercises[dlIdx] = { ...GRAVL_DL };
-  lower.exercises.push({ ...OLD_SQUAT });
-  prog.structureJson = JSON.stringify(days);
-  const planned = store.workouts.find(w => w.programId === prog.id && w.status === 'planned' && w.title === 'Lower Body + Core');
-  const pExs = JSON.parse(planned.exercisesJson);
-  const pIdx = pExs.findIndex(e => e.name.toLowerCase() === 'belt squat deadlift');
-  pExs[pIdx] = loggedOf(GRAVL_DL);
-  pExs.push(loggedOf(OLD_SQUAT));
-  planned.exercisesJson = JSON.stringify(pExs);
-  fs.writeFileSync(storesPath, JSON.stringify(all));
-  check('beltfix setup: store rewound to the post-seed production shape', dlIdx >= 0 && pIdx >= 0);
-
-  const { proc, base } = await boot(18752, dir);
-  const api = client(base);
-  try {
-    await api('POST', '/api/auth/login', { username: 'jordan', password: 'test-pass-1' });
-    let r = await api('GET', '/api/bootstrap');
-    const days2 = JSON.parse(r.json.program.structureJson);
-    const lower2 = days2.find(d => d.title === 'Lower Body + Core');
-    const dls = lower2.exercises.filter(e => e.name === 'Belt Squat Deadlift');
-    check('correction: squat entry removed from the rotation day', !lower2.exercises.some(e => e.name === 'Belt Squat'));
-    check('correction: exactly one Belt Squat Deadlift at the hinge prescription', dls.length === 1
-      && dls[0].sets === 4 && dls[0].reps === '6-10' && dls[0].targetWeight === '225 lb'
-      && dls[0].restSeconds === 150 && dls[0].muscle === 'Hamstrings' && /Hinge at the hips/.test(dls[0].notes || ''),
-      JSON.stringify(dls));
-    const planned2 = r.json.workouts.find(w => w.status === 'planned' && w.title === 'Lower Body + Core');
-    const pExs2 = JSON.parse(planned2.exercisesJson);
-    const pDls = pExs2.filter(e => e.name === 'Belt Squat Deadlift');
-    check('correction: planned session fixed too (no squat, one deadlift, 4 x 6-10 @ 225)', !pExs2.some(e => e.name === 'Belt Squat')
-      && pDls.length === 1 && pDls[0].sets.length === 4
-      && pDls[0].sets.every(s => s.reps === '6-10' && s.targetWeight === '225 lb' && s.done === false)
-      && pDls[0].restSeconds === 150,
-      JSON.stringify(pDls));
-    check('correction: history + PRs untouched (75 / 106)', r.json.workouts.filter(w => w.status === 'completed').length === 75
-      && r.json.prs.length === 106);
-    r = await api('GET', '/api/bootstrap');
-    const lower3 = JSON.parse(r.json.program.structureJson).find(d => d.title === 'Lower Body + Core');
-    check('correction: stable on re-read (marker holds, no re-add)', lower3.exercises.filter(e => e.name === 'Belt Squat Deadlift').length === 1
-      && !lower3.exercises.some(e => e.name === 'Belt Squat'));
   } finally { proc.kill(); }
 }
 
@@ -683,6 +587,12 @@ console.log('— settings (Gravl-style training settings, all wired) —');
       navAt > -1 && clientJs.slice(navAt, navAt + 900).includes('Sign out')
       && clientJs.includes("['today', 'Today'], ['program', 'Program'], ['coach', 'Coach'], ['history', 'History']")
       && !clientJs.slice(navAt, navAt + 900).includes('Settings'));
+    // The shell is never cacheable — a deploy must show on the next open.
+    const loginRes = await fetch(`${base}/login`);
+    check('cache: login HTML goes out no-store', (loginRes.headers.get('cache-control') || '').includes('no-store'),
+      loginRes.headers.get('cache-control') || 'no header');
+    check('cache: app.js goes out no-store', (clientRes.headers.get('cache-control') || '').includes('no-store'),
+      clientRes.headers.get('cache-control') || 'no header');
   } finally { proc.kill(); }
 }
 

@@ -203,12 +203,14 @@ textarea.input { resize: vertical; }
   border-top: 1px solid var(--border); background: var(--surface);
   padding-bottom: env(safe-area-inset-bottom);
 }
-.nav-inner { max-width: 36rem; margin: 0 auto; display: flex; padding: 0 8px; }
+.nav-inner { max-width: 36rem; margin: 0 auto; display: flex; padding: 0 4px; }
 .nav button {
-  flex: 1; padding: 8px 0; background: none; border: none;
-  font-family: "Barlow Condensed", sans-serif; font-size: 20px; font-weight: 700;
-  text-transform: uppercase; letter-spacing: 0.02em; color: var(--dim);
+  flex: 1 1 0; min-width: 0; padding: 8px 2px; background: none; border: none;
+  font-family: "Barlow Condensed", sans-serif; font-size: 18px; font-weight: 700;
+  text-transform: uppercase; letter-spacing: 0; color: var(--dim);
+  white-space: nowrap;
 }
+@media (max-width: 380px) { .nav button { font-size: 16px; } }
 .nav button.on { color: var(--accent); }
 
 /* login */

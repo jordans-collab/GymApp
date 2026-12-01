@@ -488,7 +488,10 @@ const REP_STYLES_UI = ['Standard', 'To failure', 'Tempo'];
 const DELOADS_UI = ['None', 'Every 4 weeks', 'Every 6 weeks', 'Every 8 weeks'];
 const MUSCLES_UI = ['Chest', 'Back', 'Shoulders', 'Biceps', 'Triceps', 'Quads', 'Hamstrings', 'Glutes', 'Calves', 'Core'];
 
-function settingsTab(data) {
+/* Workout Settings — a section of the Program tab (Jordan's ruling,
+ * Dec 1: no separate Settings tab). Account line + the full training
+ * profile form; saving posts to /api/profile like it always did. */
+function workoutSettingsSection(data) {
   const pre = data.profile || {};
   const f = {
     split: SPLITS_UI.includes(pre.split) ? pre.split : 'Auto',
@@ -574,8 +577,8 @@ function settingsTab(data) {
     }, f.pending ? 'Saving…' : 'Save settings');
 
     root.replaceChildren(
-      h('p', { class: 'kicker' }, 'Your account & training'),
-      h('h1', { class: 'h1' }, 'Settings'),
+      h('h2', { class: 'h-sec', style: 'margin-top:32px' }, 'Workout Settings'),
+      h('p', { class: 'dim', style: 'font-size:14px;margin-top:4px' }, 'Your account, and the answers your coach builds your program from.'),
       state.settingsFlash ? h('div', { class: 'flash', role: 'status', style: 'margin-top:16px' },
         h('p', { style: 'font-size:15px;font-weight:600' }, state.settingsFlash)) : null,
       h('div', { class: 'profile-grid' },
@@ -584,6 +587,11 @@ function settingsTab(data) {
           h('p', { class: 'v' }, data.ai && data.ai.live ? data.ai.label : 'Not connected'))),
       data.ai && data.ai.live ? null
         : h('p', { class: 'dim', style: 'margin-top:8px;font-size:14px' }, 'No AI brain is connected on the server — built-in program rules answer instead, and say so.'),
+      h('div', { class: 'row', style: 'margin-top:12px' },
+        h('button', {
+          type: 'button', class: 'btn-soft',
+          onclick: async () => { try { await api.logout(); } catch { /* session gone either way */ } location.href = '/login'; },
+        }, 'Sign out')),
       section('Split', h('div', { class: 'chip-row' },
         SPLITS_UI.map(s => chip(f.split === s, s === 'Auto' ? 'Auto — coach picks' : s, () => { f.split = s; draw(); })))),
       section('Your goal', h('div', { class: 'chip-row' },
@@ -824,7 +832,6 @@ function programTab(data) {
     }, 'Regenerate program'),
     regenErr,
     h('div', { class: 'row', style: 'margin-top:16px' },
-      h('button', { type: 'button', class: 'btn-soft', onclick: () => { state.editProfile = true; render(); } }, 'Edit my answers'),
       h('button', {
         type: 'button', class: 'btn-soft', style: 'color:var(--hot)',
         onclick: async (e) => {
@@ -837,6 +844,7 @@ function programTab(data) {
       }, state.confirmReset ? 'Tap again to delete everything' : 'Start over')),
     state.confirmReset ? h('p', { class: 'err-text', style: 'margin-top:8px' }, 'This deletes your program, workout history, and coach chat for good.') : null);
   frag.append(rebuild);
+  frag.append(workoutSettingsSection(data));
   return frag;
 }
 
@@ -930,11 +938,10 @@ function render() {
       ...(brainOn ? [h('p', { class: 'brain-label' }, data.ai.label)] : []),
       coachView(data.coachMessages));
   } else if (state.tab === 'history') main.append(historyTab(data));
-  else if (state.tab === 'settings') main.append(settingsTab(data));
 
   const nav = h('nav', { class: 'nav', 'aria-label': 'Main' },
     h('div', { class: 'nav-inner' },
-      [['today', 'Today'], ['program', 'Program'], ['coach', 'Coach'], ['history', 'History'], ['settings', 'Settings']].map(([t, label]) =>
+      [['today', 'Today'], ['program', 'Program'], ['coach', 'Coach'], ['history', 'History']].map(([t, label]) =>
         h('button', {
           type: 'button', class: state.tab === t ? 'on' : '', 'aria-current': state.tab === t ? 'page' : null,
           onclick: () => { state.tab = t; state.settingsFlash = ''; render(); window.scrollTo(0, 0); },
