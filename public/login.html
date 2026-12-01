@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#111314">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Workout">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+<title>Sign In — Workout</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<div class="login-wrap">
+  <p class="kicker">AI-built program</p>
+  <h1 class="h1">Workout</h1>
+  <p class="dim" style="margin:8px 0 20px">Your program, your logbook, your coach. Sign in.</p>
+
+  <div id="card"></div>
+
+  <p class="dim" style="font-size:13px; text-align:center; margin-top:22px; line-height:1.5">First time here? If the card says <b>“set your password,”</b> this is your one-time
+  setup — pick a password, and from then on it's yours alone. Nobody else can reset it from this page.</p>
+</div>
+
+<script>
+const card = document.getElementById('card');
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function render(hasPassword) {
+  card.innerHTML = '';
+  const c = el('div', 'login-card');
+  c.appendChild(el('h2', null, 'Jordan'));
+  const msg = el('div', 'login-err');
+
+  if (!hasPassword) {
+    c.appendChild(el('p', null, 'No password yet. Set yours now — this door closes once it\'s set.'));
+    const pw = document.createElement('input'); pw.type = 'password'; pw.placeholder = 'New password (6+ characters)'; pw.autocomplete = 'new-password';
+    const pw2 = document.createElement('input'); pw2.type = 'password'; pw2.placeholder = 'Type it again'; pw2.autocomplete = 'new-password';
+    c.appendChild(el('label', null, 'Set your password')); c.appendChild(pw);
+    c.appendChild(el('label', null, 'Confirm it')); c.appendChild(pw2);
+    const btn = el('button', 'login-go', 'Set my password & sign in');
+    btn.onclick = async () => {
+      msg.textContent = '';
+      if (pw.value !== pw2.value) { msg.textContent = 'The two passwords don\'t match.'; return; }
+      const r = await fetch('/api/auth/setup', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: pw.value }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok) location.href = '/';
+      else { msg.textContent = d.error || 'Something went wrong.'; if (r.status === 409) init(); }
+    };
+    c.appendChild(btn);
+  } else {
+    c.appendChild(el('p', null, 'Password is set. Sign in to train.'));
+    const pw = document.createElement('input'); pw.type = 'password'; pw.placeholder = 'Your password'; pw.autocomplete = 'current-password';
+    c.appendChild(el('label', null, 'Password')); c.appendChild(pw);
+    const btn = el('button', 'login-go', 'Sign in');
+    btn.onclick = async () => {
+      msg.textContent = '';
+      const r = await fetch('/api/auth/login', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: pw.value }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok) location.href = '/';
+      else msg.textContent = d.error || 'Something went wrong.';
+    };
+    pw.addEventListener('keydown', e => { if (e.key === 'Enter') btn.click(); });
+    c.appendChild(btn);
+  }
+  c.appendChild(msg);
+  card.appendChild(c);
+}
+
+async function init() {
+  const r = await fetch('/api/auth/status');
+  const d = await r.json();
+  if (d.me) { location.href = '/'; return; }
+  render(d.user.has_password);
+}
+
+init();
+</script>
+</body>
+</html>

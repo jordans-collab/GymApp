@@ -1,0 +1,422 @@
+'use strict';
+/*
+ * ai.js — the workout app's AI engine, behind one small interface.
+ *
+ * The Space version called the artifact runtime's `ctx.inference.complete`
+ * with a JSON schema. This standalone version keeps the SAME prompts and
+ * the SAME output shapes, and calls a real model API when a key is
+ * configured on the server:
+ *
+ *   ANTHROPIC_API_KEY  -> Anthropic Messages API   (AI_MODEL optional)
+ *   OPENAI_API_KEY     -> OpenAI Chat Completions  (AI_MODEL optional)
+ *
+ * When NO key is configured the engine does not pretend. Each function
+ * falls back to a deterministic, programmatic answer and tags it
+ * `source: "fallback"` so the server/UI can say plainly that it came
+ * from built-in rules, not a model:
+ *   - generateProgram  -> a template program built from the exercise
+ *                         library below, matched to the answers given.
+ *   - adaptNextSession -> simple progression rules (beat the target on
+ *                         every set -> small bump; missed most sets ->
+ *                         small reduction), with a factual explanation.
+ *   - substitutions    -> same-muscle picks from the exercise library
+ *                         that fit the athlete's equipment.
+ *   - coachReply       -> no canned "coaching": it answers honestly that
+ *                         the coach needs a model key on the server.
+ *
+ * Interface (all async):
+ *   aiStatus()                       -> { live, provider, model }
+ *   generateProgram(profile, opts)   -> { source, program }
+ *   adaptNextSession(input)          -> { source, adaptation } (throws if
+ *                                        it cannot adapt — caller treats
+ *                                        a throw as "no adaptation", the
+ *                                        same contract the Space had)
+ *   coachReply(input)                -> { source, reply, actionType, updatedExercises }
+ *   substitutions(input)             -> { source, alternatives }
+ *
+ * Shapes (identical to the Space's zod schemas):
+ *   PlannedExercise { name, muscle, sets, reps, targetWeight, restSeconds, notes }
+ *   ProgramGen      { name, summary, rationale, weeklySplit, progressionRule,
+ *                     days: [{ label, title, focus, exercises: [PlannedExercise] }] }
+ *   Adaptation      { explanation, changes: [{ exercise, change, reason }],
+ *                     nextExercises: [PlannedExercise] }
+ *   Coach           { reply, actionType: "none"|"adjust_today"|"substitute",
+ *                     updatedExercises: [PlannedExercise] }
+ *   Substitutions   { alternatives: [{ name, muscle, why, sets, reps, cue }] }
+ */
+
+const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY || '';
+const OPENAI_API_KEY = process.env.OPENAI_API_KEY || '';
+const AI_MODEL = process.env.AI_MODEL || '';
+
+function provider() {
+  if (ANTHROPIC_API_KEY) return { name: 'anthropic', model: AI_MODEL || 'claude-sonnet-4-5' };
+  if (OPENAI_API_KEY) return { name: 'openai', model: AI_MODEL || 'gpt-4o' };
+  return null;
+}
+
+function aiStatus() {
+  const p = provider();
+  return p
+    ? { live: true, provider: p.name, model: p.model }
+    : { live: false, provider: null, model: null };
+}
+
+/* ---------- live model call: prompt in, JSON out ---------- */
+
+function extractJson(text) {
+  const t = String(text || '').trim();
+  try { return JSON.parse(t); } catch { /* fall through */ }
+  const fenced = t.match(/```(?:json)?\s*([\s\S]*?)```/);
+  if (fenced) { try { return JSON.parse(fenced[1]); } catch { /* fall through */ } }
+  const start = t.indexOf('{');
+  const end = t.lastIndexOf('}');
+  if (start >= 0 && end > start) { try { return JSON.parse(t.slice(start, end + 1)); } catch { /* fall through */ } }
+  throw new Error('model did not return valid JSON');
+}
+
+async function completeJson(prompt, shapeHint) {
+  const p = provider();
+  if (!p) throw new Error('no AI provider configured');
+  const full = `${prompt}\n\nRespond with a single JSON object only — no prose, no markdown fences. Shape:\n${shapeHint}`;
+  if (p.name === 'anthropic') {
+    const r = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-api-key': ANTHROPIC_API_KEY,
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify({
+        model: p.model,
+        max_tokens: 4096,
+        messages: [{ role: 'user', content: full }],
+      }),
+    });
+    if (!r.ok) throw new Error(`anthropic API ${r.status}: ${(await r.text()).slice(0, 200)}`);
+    const d = await r.json();
+    const text = (d.content || []).filter(b => b.type === 'text').map(b => b.text).join('');
+    return extractJson(text);
+  }
+  const r = await fetch('https://api.openai.com/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${OPENAI_API_KEY}` },
+    body: JSON.stringify({
+      model: p.model,
+      response_format: { type: 'json_object' },
+      messages: [{ role: 'user', content: full }],
+    }),
+  });
+  if (!r.ok) throw new Error(`openai API ${r.status}: ${(await r.text()).slice(0, 200)}`);
+  const d = await r.json();
+  return extractJson(d.choices && d.choices[0] && d.choices[0].message.content);
+}
+
+/* ---------- exercise library (drives every fallback) ---------- */
+/* equipment: [] means bodyweight — always available. Otherwise the
+ * exercise needs at least one of the listed equipment tags. */
+const LIBRARY = [
+  // Chest
+  { name: 'Barbell Bench Press', muscle: 'Chest', equipment: ['Barbell & rack'], sets: 4, reps: '6-8', restSeconds: 150, cue: 'Shoulder blades pinched, bar to mid-chest, press up and slightly back.' },
+  { name: 'Dumbbell Bench Press', muscle: 'Chest', equipment: ['Dumbbells'], sets: 3, reps: '8-12', restSeconds: 90, cue: 'Dumbbells at chest level, press until arms are nearly straight.' },
+  { name: 'Push-Up', muscle: 'Chest', equipment: [], sets: 3, reps: '10-20', restSeconds: 60, cue: 'Body in one line, chest to an inch off the floor.' },
+  { name: 'Machine Chest Press', muscle: 'Chest', equipment: ['Machines'], sets: 3, reps: '10-12', restSeconds: 90, cue: 'Handles at mid-chest, press without shrugging.' },
+  { name: 'Cable Fly', muscle: 'Chest', equipment: ['Cable machine'], sets: 3, reps: '12-15', restSeconds: 60, cue: 'Soft elbows, hug the cables together in front of your chest.' },
+  { name: 'Incline Dumbbell Press', muscle: 'Chest', equipment: ['Dumbbells', 'Bench'], sets: 3, reps: '8-12', restSeconds: 90, cue: 'Bench at 30-45°, press up over your upper chest.' },
+  // Back
+  { name: 'Barbell Row', muscle: 'Back', equipment: ['Barbell & rack'], sets: 4, reps: '6-10', restSeconds: 120, cue: 'Flat back, pull the bar to your lower ribs.' },
+  { name: 'Pull-Up', muscle: 'Back', equipment: ['Pull-up bar'], sets: 3, reps: '5-10', restSeconds: 120, cue: 'Full hang to chin over the bar, no swinging.' },
+  { name: 'One-Arm Dumbbell Row', muscle: 'Back', equipment: ['Dumbbells'], sets: 3, reps: '10-12', restSeconds: 90, cue: 'Knee on bench, pull the dumbbell to your hip.' },
+  { name: 'Lat Pulldown', muscle: 'Back', equipment: ['Cable machine', 'Machines'], sets: 3, reps: '10-12', restSeconds: 90, cue: 'Chest up, bar to your upper chest, control the way up.' },
+  { name: 'Seated Cable Row', muscle: 'Back', equipment: ['Cable machine'], sets: 3, reps: '10-12', restSeconds: 90, cue: 'Sit tall, pull to your stomach, squeeze your shoulder blades.' },
+  { name: 'Band Row', muscle: 'Back', equipment: ['Resistance bands'], sets: 3, reps: '12-15', restSeconds: 60, cue: 'Anchor at chest height, row without leaning back.' },
+  // Legs — quads
+  { name: 'Barbell Back Squat', muscle: 'Quads', equipment: ['Barbell & rack'], sets: 4, reps: '5-8', restSeconds: 180, cue: 'Brace hard, sit between your heels, drive up through mid-foot.' },
+  { name: 'Goblet Squat', muscle: 'Quads', equipment: ['Dumbbells', 'Kettlebells'], sets: 3, reps: '10-12', restSeconds: 90, cue: 'Weight at your chest, elbows inside your knees at the bottom.' },
+  { name: 'Leg Press', muscle: 'Quads', equipment: ['Machines'], sets: 3, reps: '10-12', restSeconds: 120, cue: 'Feet mid-platform, knees track over toes, no lockout slam.' },
+  { name: 'Bodyweight Squat', muscle: 'Quads', equipment: [], sets: 3, reps: '15-20', restSeconds: 60, cue: 'Hips below parallel if you can, heels down.' },
+  { name: 'Walking Lunge', muscle: 'Quads', equipment: ['Dumbbells'], sets: 3, reps: '10-12', restSeconds: 90, cue: 'Long step, torso tall, drive through the front heel.' },
+  { name: 'Leg Extension', muscle: 'Quads', equipment: ['Machines'], sets: 3, reps: '12-15', restSeconds: 60, cue: 'Pause a second at the top of each rep.' },
+  // Legs — posterior
+  { name: 'Romanian Deadlift', muscle: 'Hamstrings', equipment: ['Barbell & rack', 'Dumbbells'], sets: 3, reps: '8-10', restSeconds: 120, cue: 'Hinge at the hips, bar slides down your thighs, flat back.' },
+  { name: 'Hip Thrust', muscle: 'Glutes', equipment: ['Barbell & rack', 'Bench'], sets: 3, reps: '8-12', restSeconds: 90, cue: 'Chin tucked, squeeze your glutes hard at the top.' },
+  { name: 'Kettlebell Swing', muscle: 'Glutes', equipment: ['Kettlebells'], sets: 3, reps: '12-15', restSeconds: 90, cue: 'It is a hinge, not a squat — snap your hips through.' },
+  { name: 'Lying Leg Curl', muscle: 'Hamstrings', equipment: ['Machines'], sets: 3, reps: '10-12', restSeconds: 60, cue: 'Hips pressed into the pad, curl without lifting them.' },
+  { name: 'Glute Bridge', muscle: 'Glutes', equipment: [], sets: 3, reps: '12-15', restSeconds: 60, cue: 'Ribs down, pause and squeeze at the top.' },
+  { name: 'Standing Calf Raise', muscle: 'Calves', equipment: ['Dumbbells', 'Machines'], sets: 3, reps: '12-15', restSeconds: 60, cue: 'Full stretch at the bottom, pause at the top.' },
+  // Shoulders
+  { name: 'Barbell Overhead Press', muscle: 'Shoulders', equipment: ['Barbell & rack'], sets: 4, reps: '5-8', restSeconds: 120, cue: 'Glutes tight, bar path straight, head through at the top.' },
+  { name: 'Dumbbell Shoulder Press', muscle: 'Shoulders', equipment: ['Dumbbells'], sets: 3, reps: '8-12', restSeconds: 90, cue: 'Press from ear height, no bouncing off the bottom.' },
+  { name: 'Lateral Raise', muscle: 'Shoulders', equipment: ['Dumbbells', 'Cable machine'], sets: 3, reps: '12-15', restSeconds: 60, cue: 'Lead with your elbows, raise to shoulder height.' },
+  { name: 'Pike Push-Up', muscle: 'Shoulders', equipment: [], sets: 3, reps: '8-12', restSeconds: 60, cue: 'Hips high, head between your arms at the bottom.' },
+  { name: 'Band Overhead Press', muscle: 'Shoulders', equipment: ['Resistance bands'], sets: 3, reps: '12-15', restSeconds: 60, cue: 'Stand on the band, press without leaning back.' },
+  // Arms
+  { name: 'Barbell Curl', muscle: 'Biceps', equipment: ['Barbell & rack'], sets: 3, reps: '8-12', restSeconds: 60, cue: 'Elbows pinned, no swinging the weight up.' },
+  { name: 'Dumbbell Curl', muscle: 'Biceps', equipment: ['Dumbbells'], sets: 3, reps: '10-12', restSeconds: 60, cue: 'Turn your pinky up slightly at the top.' },
+  { name: 'Hammer Curl', muscle: 'Biceps', equipment: ['Dumbbells', 'Kettlebells'], sets: 3, reps: '10-12', restSeconds: 60, cue: 'Neutral grip, thumbs up the whole way.' },
+  { name: 'Cable Curl', muscle: 'Biceps', equipment: ['Cable machine'], sets: 3, reps: '12-15', restSeconds: 60, cue: 'Step away from the stack so tension never lets off.' },
+  { name: 'Triceps Pushdown', muscle: 'Triceps', equipment: ['Cable machine'], sets: 3, reps: '10-15', restSeconds: 60, cue: 'Elbows locked at your sides, full lockout each rep.' },
+  { name: 'Overhead Dumbbell Extension', muscle: 'Triceps', equipment: ['Dumbbells'], sets: 3, reps: '10-12', restSeconds: 60, cue: 'Elbows point forward, lower behind your head slowly.' },
+  { name: 'Bench Dip', muscle: 'Triceps', equipment: ['Bench'], sets: 3, reps: '10-15', restSeconds: 60, cue: 'Shoulders down away from your ears as you dip.' },
+  { name: 'Diamond Push-Up', muscle: 'Triceps', equipment: [], sets: 3, reps: '8-15', restSeconds: 60, cue: 'Hands under your sternum, elbows tight to your ribs.' },
+  // Core
+  { name: 'Plank', muscle: 'Core', equipment: [], sets: 3, reps: '30-60s', restSeconds: 45, cue: 'One straight line — squeeze glutes and brace like a punch is coming.' },
+  { name: 'Dead Bug', muscle: 'Core', equipment: [], sets: 3, reps: '8-10', restSeconds: 45, cue: 'Lower back glued to the floor the whole set.' },
+  { name: 'Cable Woodchopper', muscle: 'Core', equipment: ['Cable machine'], sets: 3, reps: '10-12', restSeconds: 45, cue: 'Rotate through your ribs, hips stay square.' },
+  { name: 'Hanging Knee Raise', muscle: 'Core', equipment: ['Pull-up bar'], sets: 3, reps: '10-15', restSeconds: 60, cue: 'Curl your pelvis up — do not just lift your legs.' },
+];
+
+function equipmentOk(ex, equipment) {
+  if (!ex.equipment.length) return true; // bodyweight
+  if (!equipment.length) return true;    // "full gym" — nothing recorded
+  return ex.equipment.some(tag => equipment.includes(tag));
+}
+
+function avoidByLimitation(ex, limitations) {
+  const lim = String(limitations || '').toLowerCase();
+  if (!lim) return false;
+  const name = ex.name.toLowerCase();
+  if (/overhead|shoulder press|pike/.test(name) && /shoulder|overhead/.test(lim)) return true;
+  if (/squat|lunge|leg press/.test(name) && /knee/.test(lim)) return true;
+  if (/deadlift|swing|row/.test(name) && /back|deadlift/.test(lim)) return true;
+  return false;
+}
+
+function pickExercises(muscles, equipment, limitations, count) {
+  const out = [];
+  for (const m of muscles) {
+    const candidates = LIBRARY.filter(e => e.muscle === m && equipmentOk(e, equipment) && !avoidByLimitation(e, limitations));
+    for (const c of candidates) {
+      if (out.length >= count) break;
+      if (!out.some(e => e.name === c.name)) out.push(c);
+    }
+    if (out.length >= count) break;
+  }
+  return out;
+}
+
+function toPlanned(ex, goal) {
+  let sets = ex.sets;
+  let reps = ex.reps;
+  if (goal === 'Get stronger') { sets = Math.min(5, sets + 1); }
+  if (goal === 'Lose fat') { reps = ex.reps.includes('s') ? ex.reps : '12-15'; }
+  return {
+    name: ex.name,
+    muscle: ex.muscle,
+    sets,
+    reps,
+    targetWeight: 'RPE 7 — leaves about 3 reps in reserve',
+    restSeconds: ex.restSeconds,
+    notes: ex.cue,
+  };
+}
+
+/* ---------- fallback: template program ---------- */
+
+const SPLITS = {
+  2: [
+    { label: 'Day 1', title: 'Full Body A', focus: 'Squat · Press · Row', muscles: ['Quads', 'Chest', 'Back', 'Core'] },
+    { label: 'Day 2', title: 'Full Body B', focus: 'Hinge · Press · Pull', muscles: ['Hamstrings', 'Shoulders', 'Back', 'Biceps'] },
+  ],
+  3: [
+    { label: 'Day 1', title: 'Push', focus: 'Chest · Shoulders · Triceps', muscles: ['Chest', 'Shoulders', 'Triceps', 'Chest'] },
+    { label: 'Day 2', title: 'Pull', focus: 'Back · Biceps', muscles: ['Back', 'Back', 'Biceps', 'Core'] },
+    { label: 'Day 3', title: 'Legs', focus: 'Quads · Hamstrings · Glutes', muscles: ['Quads', 'Hamstrings', 'Glutes', 'Calves'] },
+  ],
+  4: [
+    { label: 'Day 1', title: 'Upper A', focus: 'Chest · Back · Arms', muscles: ['Chest', 'Back', 'Shoulders', 'Biceps'] },
+    { label: 'Day 2', title: 'Lower A', focus: 'Quads · Calves', muscles: ['Quads', 'Hamstrings', 'Calves', 'Core'] },
+    { label: 'Day 3', title: 'Upper B', focus: 'Shoulders · Back · Arms', muscles: ['Shoulders', 'Back', 'Chest', 'Triceps'] },
+    { label: 'Day 4', title: 'Lower B', focus: 'Glutes · Hamstrings', muscles: ['Glutes', 'Quads', 'Hamstrings', 'Core'] },
+  ],
+  5: [
+    { label: 'Day 1', title: 'Push', focus: 'Chest · Shoulders · Triceps', muscles: ['Chest', 'Shoulders', 'Triceps'] },
+    { label: 'Day 2', title: 'Pull', focus: 'Back · Biceps', muscles: ['Back', 'Back', 'Biceps'] },
+    { label: 'Day 3', title: 'Legs', focus: 'Quads · Hamstrings · Glutes', muscles: ['Quads', 'Hamstrings', 'Glutes', 'Calves'] },
+    { label: 'Day 4', title: 'Upper', focus: 'Chest · Back · Arms', muscles: ['Chest', 'Back', 'Triceps', 'Biceps'] },
+    { label: 'Day 5', title: 'Lower + Core', focus: 'Hinge · Quads · Core', muscles: ['Hamstrings', 'Quads', 'Core', 'Calves'] },
+  ],
+  6: [
+    { label: 'Day 1', title: 'Push A', focus: 'Chest · Shoulders · Triceps', muscles: ['Chest', 'Shoulders', 'Triceps'] },
+    { label: 'Day 2', title: 'Pull A', focus: 'Back · Biceps', muscles: ['Back', 'Back', 'Biceps'] },
+    { label: 'Day 3', title: 'Legs A', focus: 'Quads · Calves', muscles: ['Quads', 'Hamstrings', 'Calves'] },
+    { label: 'Day 4', title: 'Push B', focus: 'Shoulders · Chest · Triceps', muscles: ['Shoulders', 'Chest', 'Triceps'] },
+    { label: 'Day 5', title: 'Pull B', focus: 'Back · Core', muscles: ['Back', 'Biceps', 'Core'] },
+    { label: 'Day 6', title: 'Legs B', focus: 'Glutes · Hamstrings', muscles: ['Glutes', 'Quads', 'Hamstrings'] },
+  ],
+};
+
+function templateProgram(profile) {
+  const daysWanted = Math.min(6, Math.max(2, profile.daysPerWeek || 3));
+  const split = SPLITS[daysWanted] || SPLITS[3];
+  const days = split.map(d => ({
+    label: d.label,
+    title: d.title,
+    focus: d.focus,
+    exercises: pickExercises(d.muscles, profile.equipment, profile.limitations, 5).map(e => toPlanned(e, profile.goal)),
+  }));
+  const splitNames = days.map(d => d.title).join(' · ');
+  return {
+    name: `${profile.goal} — ${daysWanted}-Day Starter`,
+    summary: `A ${daysWanted}-day weekly split built from a built-in template, matched to your equipment.`,
+    rationale: 'This program came from the app\'s built-in starter template (the AI engine is not connected yet — it needs a model key on the server). The split, exercise picks, and starting efforts are matched to your goal, experience, equipment, and limitations, and the per-workout progression rules still adapt your next session from what you log.',
+    weeklySplit: splitNames,
+    progressionRule: 'When you complete every set of an exercise at the top of its rep range, the next session bumps the target slightly. When you miss most sets, it holds or eases off. One good session at a time.',
+    days,
+  };
+}
+
+/* ---------- fallback: rule-based adaptation ---------- */
+
+function parseWeightNum(s) {
+  const m = String(s || '').match(/([\d.]+)/);
+  return m ? parseFloat(m[1]) : null;
+}
+function repTop(reps) {
+  const parts = String(reps || '').split('-').map(x => parseInt(x, 10)).filter(Number.isFinite);
+  return parts.length ? parts[parts.length - 1] : null;
+}
+
+function ruleAdaptation({ completedWorkout, perfText, nextPlanned }) {
+  // Index the completed session's per-exercise performance from the
+  // logged structure the server passes in `perfByExercise`.
+  const perf = completedWorkout.perfByExercise || {};
+  const changes = [];
+  const nextExercises = nextPlanned.map(ex => {
+    const p = perf[ex.name];
+    if (!p || !p.totalSets) return ex;
+    const w = parseWeightNum(ex.targetWeight);
+    if (w === null) return ex;
+    const top = repTop(ex.reps);
+    const beatAll = p.doneSets === p.totalSets && top !== null && p.minReps !== null && p.minReps >= top;
+    const missedMost = p.doneSets < Math.ceil(p.totalSets / 2);
+    if (beatAll) {
+      const bumped = Math.round((w + (w >= 100 ? 5 : 2.5)) * 10) / 10;
+      changes.push({ exercise: ex.name, change: `Target up to ${bumped} lb`, reason: 'You hit every set at the top of the rep range last time.' });
+      return { ...ex, targetWeight: `${bumped} lb` };
+    }
+    if (missedMost) {
+      const eased = Math.round(w * 0.9 * 10) / 10;
+      changes.push({ exercise: ex.name, change: `Target eased to ${eased} lb`, reason: 'Most sets were missed last time — a small step back builds momentum.' });
+      return { ...ex, targetWeight: `${eased} lb` };
+    }
+    return ex;
+  });
+  const explanation = changes.length
+    ? `Built-in progression rules adjusted your next session (the AI coach isn't connected yet, so no AI was involved): ${changes.map(c => `${c.exercise} — ${c.change.toLowerCase()}`).join('; ')}.`
+    : 'Built-in progression rules checked your last session (the AI coach isn\'t connected yet, so no AI was involved): nothing earned a bump or an ease-off, so your next session stands as planned.';
+  return { explanation, changes, nextExercises };
+}
+
+/* ---------- fallback: library substitutions ---------- */
+
+function librarySubstitutions({ exerciseName, muscle, equipment, limitations }) {
+  const alts = LIBRARY
+    .filter(e => e.muscle === muscle && e.name !== exerciseName && equipmentOk(e, equipment) && !avoidByLimitation(e, limitations))
+    .slice(0, 3)
+    .map(e => ({
+      name: e.name,
+      muscle: e.muscle,
+      why: `Works the same muscle (${e.muscle}) and fits the equipment you have.`,
+      sets: e.sets,
+      reps: e.reps,
+      cue: e.cue,
+    }));
+  return alts;
+}
+
+/* ---------- public interface ---------- */
+
+const PROGRAM_SHAPE = `{ "name": string, "summary": string, "rationale": string, "weeklySplit": string, "progressionRule": string, "days": [{ "label": string, "title": string, "focus": string, "exercises": [{ "name": string, "muscle": string, "sets": number, "reps": string, "targetWeight": string, "restSeconds": number, "notes": string }] }] }`;
+const ADAPT_SHAPE = `{ "explanation": string, "changes": [{ "exercise": string, "change": string, "reason": string }], "nextExercises": [{ "name": string, "muscle": string, "sets": number, "reps": string, "targetWeight": string, "restSeconds": number, "notes": string }] }`;
+const COACH_SHAPE = `{ "reply": string, "actionType": "none" | "adjust_today" | "substitute", "updatedExercises": [{ "name": string, "muscle": string, "sets": number, "reps": string, "targetWeight": string, "restSeconds": number, "notes": string }] }`;
+const SUB_SHAPE = `{ "alternatives": [{ "name": string, "muscle": string, "why": string, "sets": number, "reps": string, "cue": string }] }`;
+
+async function generateProgram(profile, opts = {}) {
+  if (!provider()) return { source: 'fallback', program: templateProgram(profile) };
+  const steer = opts.steer ? `\n- Athlete's request for this rebuild: ${opts.steer}` : '';
+  const history = opts.historyText ? `\n\nRECENT LOGGED PERFORMANCE\n${opts.historyText}` : '';
+  const prompt = opts.regenerate
+    ? `You are an expert strength coach rebuilding a training program.
+
+ATHLETE
+- Goal: ${profile.goal}
+- Experience: ${profile.experience}
+- Days per week: ${profile.daysPerWeek}
+- Equipment: ${(profile.equipment || []).join(', ') || 'Full gym'}
+- Limitations: ${profile.limitations || 'None'}
+- Session length: about ${profile.sessionMinutes} minutes${steer}${history}
+
+Build exactly ${profile.daysPerWeek} days, 4-7 exercises each, using only the available equipment and respecting limitations. Use the logged performance to set realistic starting target weights/efforts. Explain in the rationale what changed versus a generic program and why.`
+    : `You are an expert strength coach building a training program for one person.
+
+ONBOARDING
+- Primary goal: ${profile.goal}
+- Experience level: ${profile.experience}
+- Training days per week: ${profile.daysPerWeek}
+- Available equipment: ${(profile.equipment || []).length ? profile.equipment.join(', ') : 'Full gym'}
+- Injuries / limitations / things to avoid: ${profile.limitations || 'None reported'}
+- Session length available: about ${profile.sessionMinutes} minutes
+
+Build a complete weekly program with exactly ${profile.daysPerWeek} training days. For each day give 4-7 exercises that only use the available equipment and respect every limitation. Sets should be 2-5 per exercise. Reps as a range like "8-10" or a single scheme like "5". Target weights: give a concrete starting suggestion the lifter can act on (a weight if the equipment implies one, otherwise an effort cue like "RPE 7 — leaves 3 reps in reserve"). Rest seconds 45-180 based on the lift. Notes: one short form cue per exercise. The rationale must briefly explain why this split and exercise selection fits THIS goal, experience, equipment, and limitations.`;
+  const program = await completeJson(prompt, PROGRAM_SHAPE);
+  return { source: 'ai', program };
+}
+
+async function adaptNextSession(input) {
+  if (!provider()) return { source: 'fallback', adaptation: ruleAdaptation(input) };
+  const { profile, completedWorkout, perfText, nextWorkout, nextPlanned } = input;
+  const prompt = `You are an expert strength coach adapting the NEXT session based on what the athlete actually did.
+
+ATHLETE: goal ${profile?.goal ?? 'general fitness'}, experience ${profile?.experience ?? 'intermediate'}, limitations: ${profile?.limitations || 'none'}.
+
+JUST COMPLETED — "${completedWorkout.title}" (${completedWorkout.focus})
+${perfText}
+
+NEXT SESSION AS CURRENTLY PLANNED — "${nextWorkout.title}" (${nextWorkout.focus})
+${nextPlanned.map(e => `${e.name}: ${e.sets} sets × ${e.reps} @ ${e.targetWeight}, rest ${e.restSeconds}s — ${e.notes}`).join('\n')}
+
+Adapt the next session: if the athlete beat targets (all sets done at/above target reps), progress the related lifts sensibly (small weight jump or extra reps). If they missed targets or skipped sets, hold or slightly reduce and say so plainly — no guilt-tripping. Keep the same session structure and exercise count unless a miss clearly calls for a swap; respect the limitations. Return the FULL updated exercise list for the next session, plus a short honest explanation and the per-exercise changes with reasons.`;
+  const adaptation = await completeJson(prompt, ADAPT_SHAPE);
+  return { source: 'ai', adaptation };
+}
+
+async function coachReply(input) {
+  if (!provider()) {
+    return {
+      source: 'fallback',
+      reply: 'The AI coach isn\'t connected in this copy of the app yet — it needs a model key on the server, and until then I can\'t actually coach, swap exercises, or adjust your day. Your message is saved here. Everything else — your program, logging, and the rest timer — works without it.',
+      actionType: 'none',
+      updatedExercises: [],
+    };
+  }
+  const { profile, program, target, targetDesc, recentDoneText, convoText } = input;
+  const prompt = `You are the athlete's personal AI coach inside their workout app. Be direct, knowledgeable, and brief — a few short paragraphs max, plain language, no hype.
+
+ATHLETE: goal ${profile?.goal ?? '—'}, experience ${profile?.experience ?? '—'}, equipment ${((profile && profile.equipment) || []).join(', ') || 'full gym'}, limitations: ${profile?.limitations || 'none reported'}.
+PROGRAM: ${program ? `${program.name} — ${program.weeklySplit}. Why it's built this way: ${program.rationale}` : 'none yet'}
+NEXT WORKOUT: ${targetDesc}
+RECENT COMPLETED WORKOUTS: ${recentDoneText || 'none yet'}
+
+CONVERSATION SO FAR
+${convoText}
+
+RULES
+- If the athlete only asks a question (why an exercise, how progression works, form, etc.), answer it and set actionType "none" with an empty updatedExercises list.
+- If they report soreness, pain, or an injury, OR missing equipment, OR ask to swap/replace something in the next workout: set actionType "adjust_today" (or "substitute" for a straight exercise swap) and return the FULL updated exercise list for the next workout in updatedExercises — same session length, sensible replacements that respect their equipment and limitations, loads adjusted down where soreness/injury calls for it. In reply, say plainly what you changed and why, and note the change only takes effect when they tap Apply.
+- Never diagnose an injury. If pain sounds serious (sharp, joint, radiating, numbness), tell them to stop and see a professional, and still offer the gentler adjusted session.
+- For updatedExercises entries use fields: name, muscle, sets (number), reps (string), targetWeight (string), restSeconds (number), notes (short cue).`;
+  const result = await completeJson(prompt, COACH_SHAPE);
+  return { source: 'ai', ...result };
+}
+
+async function substitutions(input) {
+  if (!provider()) return { source: 'fallback', alternatives: librarySubstitutions(input) };
+  const prompt = `An athlete needs substitutes for "${input.exerciseName}"${input.muscle ? ` (targets: ${input.muscle})` : ''}. Reason: ${input.reason}.
+Their available equipment: ${(input.equipment || []).join(', ') || 'full gym'}. Limitations: ${input.limitations || 'none'}. Experience: ${input.experience ?? 'intermediate'}.
+Give exactly 3 alternatives that hit the same muscles, only use their equipment, and respect their limitations. For each: why it works as a replacement, sets, a reps range, and one short form cue.`;
+  const result = await completeJson(prompt, SUB_SHAPE);
+  return { source: 'ai', alternatives: result.alternatives || [] };
+}
+
+module.exports = { aiStatus, generateProgram, adaptNextSession, coachReply, substitutions, LIBRARY };

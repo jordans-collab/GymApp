@@ -1,0 +1,180 @@
+# Workout — standalone web app
+
+Jordan's workout app: the Gravl replacement, ported out of the Muse
+Space (`~/workspace/ts-spaces/workout-app`) into a small standalone
+Express app that can live at its own URL and be added to an iPhone
+home screen. Modeled on the investing-game app
+(`~/workspace/business/investing-game-app/`): JSON files in a
+`DATA_DIR`, scrypt password auth, httpOnly cookie sessions, generated
+PWA icons, pass-through service worker.
+
+## Run it
+
+```bash
+npm install
+PORT=3000 DATA_DIR=/data node server.js     # or: npm start
+```
+
+Open it, set a password on first run (single user — Jordan; only a
+scrypt hash + salt is ever stored, in `DATA_DIR/users.json`), and the
+app is ready. Sessions last 30 days.
+
+## What's in it
+
+- **Onboarding** — goal, experience, days/week, equipment, limitations,
+  session length → a training program + first week of workouts.
+- **Today** — the next session with set-by-set logging (weight, reps,
+  done), a rest timer that opens when you check a set off, per-exercise
+  swaps, streak / this-week / volume stats, and the adaptation banner
+  after each finished workout.
+- **Program** — the active program (split, rationale, progression
+  rule, day-by-day exercises), regenerate with an optional steer,
+  edit answers, start over.
+- **Coach** — chat with quick-ask chips; coach suggestions that change
+  the next workout arrive with an **Apply** button.
+- **History** — completed sessions with volume and top sets, personal
+  records (when imported), and the adaptation log.
+
+## The AI engine — what's live, what's pending
+
+All AI lives behind `ai.js`, with the same prompts and output shapes
+the Space used. It turns on when a model key is on the server:
+
+| Env var | Effect |
+|---|---|
+| `ANTHROPIC_API_KEY` | Live AI via Anthropic (`AI_MODEL` optional, default `claude-sonnet-4-5`) |
+| `OPENAI_API_KEY` | Live AI via OpenAI (`AI_MODEL` optional, default `gpt-4o`) |
+
+**With a key:** program generation, regeneration, per-workout
+adaptation, coach chat (incl. apply-able adjustments), and
+substitutions are all live model calls.
+
+**Without a key (current state):** nothing is faked. The engine
+answers from built-in rules and says so in the output itself:
+
+- Program generation → a starter template matched to the answers
+  (labeled in the UI: "Built from the app's built-in starter
+  template…").
+- Adaptation → progression rules (beat every set at the top of the
+  range → small bump; missed most sets → small ease-off), with the
+  explanation prefixed "Built-in progression rules…".
+- Substitutions → same-muscle picks from a built-in exercise library
+  that fit the athlete's equipment.
+- Coach → replies honestly that the coach isn't connected yet; the
+  message is saved, no coaching is invented.
+
+`GET /api/bootstrap` exposes `ai: { live, provider, model }`.
+
+## Data
+
+One file: `DATA_DIR/store.json` — profile, programs, workouts,
+adjustments, coach messages, PRs, and per-exercise history, mirroring
+the Space's tables. `DATA_DIR/users.json` / `sessions.json` hold the
+password hash and sessions. Back up the `DATA_DIR` folder and you have
+everything.
+
+## Gravl import
+
+Two doors, both behind sign-in **or** the `x-import-secret` header
+matching the `IMPORT_SECRET` env var.
+
+### A. Gravl's CSV export (the real injection — primary)
+
+`POST /api/import/gravl-csv` with the export file as a `text/csv`
+body (or JSON `{ "csv": "<contents>" }`). The canonical source file
+is `gravl-injection/gravl-workouts-2026-12-01.csv` (Jordan's export:
+1,373 set rows, 75 sessions, 2026-05-23 → 2026-11-30, 128 exercises).
+
+The parser (`gravl-csv.js`) derives, from actuals only:
+
+- **History** — every session with its full set-level log.
+- **PRs** — max weight per exercise (Leg Press 850, Deadlift 495, …).
+- **Per-exercise history + working weights** — sessions count, last
+  session date, last session's sets, last top weight, all-time max —
+  exposed in `/api/bootstrap` as `exerciseHistory`.
+- **Current program** — his rotation reconstructed from the most
+  recent ~3 weeks: one day per workout name (Push, Pull, Lower Body
+  + Core, …), exercises and working weights from each name's most
+  recent session. Labeled "My Gravl Rotation", source `import`.
+- **Profile (derived only)** — days/week (last-3-weeks frequency) and
+  session minutes (median duration). Goal, experience, equipment, and
+  limitations are **not** in the export and are left blank — never
+  guessed. Fill the real ones in later via **Program → Edit my
+  answers**.
+
+Seed-file alternative: drop the export at `DATA_DIR/gravl.csv`
+before first boot and it applies once (renamed to
+`gravl.applied.csv` afterwards).
+
+Re-running the CSV import replaces the program, PRs, and exercise
+history, and appends the history sessions again — run it once, or
+reset first (Program → Start over) for a clean reload.
+
+### B. JSON import (programmatic shape)
+
+`POST /api/import` with any subset of:
+
+```jsonc
+{
+  "profile": {            // full onboarding answers — skips onboarding
+    "goal": "Get stronger", "experience": "Intermediate — 1–3 years",
+    "daysPerWeek": 3, "equipment": ["Barbell & rack"],
+    "limitations": "", "sessionMinutes": 60
+  },
+  "program": {
+    "name": "…", "summary": "…", "rationale": "…",
+    "weeklySplit": "…", "progressionRule": "…",
+    "days": [{ "label": "Day 1", "title": "Push", "focus": "…",
+      "exercises": [{ "name": "Bench Press", "muscle": "Chest",
+        "sets": 4, "reps": "6-8", "targetWeight": "185 lb",
+        "restSeconds": 150, "notes": "…" }] }]
+  },
+  "history": [{           // past workouts, stored as completed
+    "title": "Push", "focus": "…", "dayLabel": "Day 1",
+    "completedAt": "2026-11-24T17:30:00.000Z", "durationSec": 3300,
+    "exercises": [{ "name": "Bench Press", "muscle": "Chest",
+      "notes": "", "restSeconds": 150,
+      "sets": [{ "reps": "6-8", "targetWeight": "185 lb",
+        "actualReps": 8, "actualWeight": 185, "done": true }] }]
+  }],
+  "prs": [{ "exercise": "Bench Press", "weight": 225, "reps": 3, "date": "2026-11-10" }],
+  "exerciseHistory": { "Bench Press": { "sessions": 12, "lastDate": "2026-11-24",
+    "lastTopWeight": 185, "lastSets": [{ "reps": 8, "weight": 185 }], "maxWeight": 225 } }
+}
+```
+
+The same shape at `DATA_DIR/import.json` applies once at boot (only
+while no profile exists; renamed to `import.applied.json`).
+A worked example lives in `tests/fixtures/sample-import.json`.
+
+## Tests
+
+```bash
+npm test        # tests/smoke.mjs — 62 checks, all green
+```
+
+Boots the real server on throwaway ports/data dirs and drives the
+whole flow over HTTP, including loading the **real** Gravl CSV and
+verifying the 75 sessions, the 2026-11-30 "Lower Body + Core"
+session (Barbell Lunge 95/135/135, Leg Extension to 250), the
+Leg Press 850 / Deadlift 495 PRs, and the reconstructed rotation.
+
+## Deploy (when Jordan says go)
+
+Not deployed yet, and no GitHub repo has been created — Jordan
+creates repos himself. When he's ready:
+
+1. Create a GitHub repo (e.g. `workout-app`) and push this tree
+   (everything except `node_modules/` and `data/` — see `.gitignore`).
+2. Railway: new project → deploy from that repo (the included
+   `railway.json` sets `npm start`).
+3. Add a **volume** mounted at `/data`.
+4. Env vars: `DATA_DIR=/data`, `PORT` (Railway sets it),
+   `IMPORT_SECRET` (a long random string, for feeding imports),
+   and — to turn the AI on — `ANTHROPIC_API_KEY` (or
+   `OPENAI_API_KEY`, optional `AI_MODEL`).
+5. Feed the Gravl data: `POST /api/import/gravl-csv` with the
+   canonical CSV and the `x-import-secret` header, or copy the CSV
+   onto the volume as `/data/gravl.csv` before first boot.
+6. Open the URL on the iPhone → Share → **Add to Home Screen** →
+   open from the icon, set the password once. Done — Gravl can go.

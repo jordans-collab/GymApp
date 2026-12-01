@@ -1,0 +1,164 @@
+{
+  "source": "Apple Health (HealthKit via Muse health-cli)",
+  "pulled_at": "2026-12-01",
+  "requested_window": {
+    "start": "2025-12-01",
+    "end": "2026-12-01"
+  },
+  "coverage": {
+    "complete": false,
+    "synced_window": {
+      "earliest": "2026-10-27",
+      "latest": "2026-11-30"
+    },
+    "note": "Only data synced from the iPhone from 2026-10-27 onward was available. The other ~330 days of the 12-month window are not synced; a Health backfill from the phone could extend coverage. Findings below reflect the synced window only."
+  },
+  "workout_count": 9,
+  "workout_types": {
+    "traditionalStrengthTraining": 9
+  },
+  "strength_exercise_detail": "none - sessions carry duration/energy/HR only, no exercises, sets, reps, or weights",
+  "body_measurements": {
+    "weight": null,
+    "bmi": null,
+    "body_fat_percentage": null,
+    "note": "No weight, BMI, or body-fat records are present in the synced Apple Health data (fields not observed at all)."
+  },
+  "workouts": [
+    {
+      "source_id": "healthkit_94567AB7-7409-469C-8A5B-10816AA85AAB",
+      "type": "traditionalStrengthTraining",
+      "start_datetime": "2026-10-27 13:59:49",
+      "end_datetime": "2026-10-27 15:12:03",
+      "timezone": "America/Chicago",
+      "duration_min": 72.2,
+      "active_duration_sec": 4334.4,
+      "energy_burned_kcal": 319.3,
+      "hr_average_bpm": null,
+      "hr_max_bpm": null,
+      "is_indoor": true,
+      "exercise_detail": null,
+      "exercise_detail_note": "Apple Health stores no exercise/set/rep/weight detail for these sessions - duration, energy and heart rate only."
+    },
+    {
+      "source_id": "healthkit_BAD7194E-2B47-46BD-83A0-4869F62421DD",
+      "type": "traditionalStrengthTraining",
+      "start_datetime": "2026-10-29 14:00:58",
+      "end_datetime": "2026-10-29 15:01:38",
+      "timezone": "America/Chicago",
+      "duration_min": 60.7,
+      "active_duration_sec": 3639.7,
+      "energy_burned_kcal": 268.6,
+      "hr_average_bpm": null,
+      "hr_max_bpm": null,
+      "is_indoor": true,
+      "exercise_detail": null,
+      "exercise_detail_note": "Apple Health stores no exercise/set/rep/weight detail for these sessions - duration, energy and heart rate only."
+    },
+    {
+      "source_id": "healthkit_F0CCFCF8-65F9-424C-AE03-6DDA318D2BA5",
+      "type": "traditionalStrengthTraining",
+      "start_datetime": "2026-10-30 11:21:34",
+      "end_datetime": "2026-10-30 12:09:42",
+      "timezone": "America/Chicago",
+      "duration_min": 48.1,
+      "active_duration_sec": 2888.0,
+      "energy_burned_kcal": 266.0,
+      "hr_average_bpm": null,
+      "hr_max_bpm": null,
+      "is_indoor": null,
+      "exercise_detail": null,
+      "exercise_detail_note": "Apple Health stores no exercise/set/rep/weight detail for these sessions - duration, energy and heart rate only."
+    },
+    {
+      "source_id": "healthkit_A5E371B1-3AAE-43A0-B1B1-11C2E6769955",
+      "type": "traditionalStrengthTraining",
+      "start_datetime": "2026-10-30 11:49:13",
+      "end_datetime": "2026-10-30 13:26:44",
+      "timezone": "America/Chicago",
+      "duration_min": 97.5,
+      "active_duration_sec": 5851.2,
+      "energy_burned_kcal": 427.4,
+      "hr_average_bpm": null,
+      "hr_max_bpm": null,
+      "is_indoor": true,
+      "exercise_detail": null,
+      "exercise_detail_note": "Apple Health stores no exercise/set/rep/weight detail for these sessions - duration, energy and heart rate only."
+    },
+    {
+      "source_id": "healthkit_6EC242A7-0309-40D0-BDB8-7750BF2534A7",
+      "type": "traditionalStrengthTraining",
+      "start_datetime": "2026-11-10 12:52:37",
+      "end_datetime": "2026-11-10 13:41:29",
+      "timezone": "America/Chicago",
+      "duration_min": 48.9,
+      "active_duration_sec": 2931.6,
+      "energy_burned_kcal": 416.6,
+      "hr_average_bpm": 127.7,
+      "hr_max_bpm": 155,
+      "is_indoor": true,
+      "exercise_detail": null,
+      "exercise_detail_note": "Apple Health stores no exercise/set/rep/weight detail for these sessions - duration, energy and heart rate only."
+    },
+    {
+      "source_id": "healthkit_56B50BCD-7867-47EF-9F5A-8E6B24AAF41D",
+      "type": "traditionalStrengthTraining",
+      "start_datetime": "2026-11-12 14:50:06",
+      "end_datetime": "2026-11-12 15:16:47",
+      "timezone": "America/Chicago",
+      "duration_min": 26.7,
+      "active_duration_sec": 1601.2,
+      "energy_burned_kcal": 238.6,
+      "hr_average_bpm": 129.6,
+      "hr_max_bpm": 151,
+      "is_indoor": true,
+      "exercise_detail": null,
+      "exercise_detail_note": "Apple Health stores no exercise/set/rep/weight detail for these sessions - duration, energy and heart rate only."
+    },
+    {
+      "source_id": "healthkit_3001989F-8E56-4AE4-9519-A04F084198E6",
+      "type": "traditionalStrengthTraining",
+      "start_datetime": "2026-11-18 12:36:59",
+      "end_datetime": "2026-11-18 13:26:04",
+      "timezone": "America/Chicago",
+      "duration_min": 49.1,
+      "active_duration_sec": 2945.1,
+      "energy_burned_kcal": 399.7,
+      "hr_average_bpm": 131.7,
+      "hr_max_bpm": 156,
+      "is_indoor": true,
+      "exercise_detail": null,
+      "exercise_detail_note": "Apple Health stores no exercise/set/rep/weight detail for these sessions - duration, energy and heart rate only."
+    },
+    {
+      "source_id": "healthkit_7B406F93-D672-45F5-82C8-C10EFAD67DDE",
+      "type": "traditionalStrengthTraining",
+      "start_datetime": "2026-11-19 12:39:09",
+      "end_datetime": "2026-11-19 13:20:30",
+      "timezone": "America/Chicago",
+      "duration_min": 41.4,
+      "active_duration_sec": 2481.3,
+      "energy_burned_kcal": 338.9,
+      "hr_average_bpm": 132.1,
+      "hr_max_bpm": 153,
+      "is_indoor": true,
+      "exercise_detail": null,
+      "exercise_detail_note": "Apple Health stores no exercise/set/rep/weight detail for these sessions - duration, energy and heart rate only."
+    },
+    {
+      "source_id": "healthkit_AD39F7E0-ECBD-474E-9338-8F1B9B99AF8E",
+      "type": "traditionalStrengthTraining",
+      "start_datetime": "2026-11-30 14:34:01",
+      "end_datetime": "2026-11-30 15:34:39",
+      "timezone": "America/Chicago",
+      "duration_min": 60.6,
+      "active_duration_sec": 3638.2,
+      "energy_burned_kcal": 429.7,
+      "hr_average_bpm": 129.9,
+      "hr_max_bpm": 161,
+      "is_indoor": true,
+      "exercise_detail": null,
+      "exercise_detail_note": "Apple Health stores no exercise/set/rep/weight detail for these sessions - duration, energy and heart rate only."
+    }
+  ]
+}

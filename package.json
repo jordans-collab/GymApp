@@ -1,0 +1,16 @@
+{
+  "name": "workout-app-web",
+  "version": "1.0.0",
+  "description": "Jordan's workout app — Gravl replacement with an AI engine (standalone web version of the workout-app Space)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node tests/smoke.mjs"
+  },
+  "dependencies": {
+    "express": "^4.18.2"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

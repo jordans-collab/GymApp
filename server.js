@@ -1,0 +1,953 @@
+'use strict';
+/*
+ * Workout — Jordan's standalone workout app (Gravl replacement).
+ *
+ * A faithful port of the workout-app Space (client/src/App.tsx +
+ * server/src/actions.ts) to a small Express app, following the
+ * investing-game app's pattern: JSON files in DATA_DIR, scrypt password
+ * auth, httpOnly cookie sessions, generated PWA icons.
+ *
+ * Single user: Jordan. No password is seeded anywhere — on first run he
+ * sets his own from the login page; only a scrypt hash + salt is stored
+ * in DATA_DIR/users.json.
+ *
+ * The AI engine lives in ai.js. Without a model key on the server it
+ * answers from built-in templates/rules and says so — see ai.js and the
+ * README for exactly which features are live vs pending a key.
+ */
+const express = require('express');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const zlib = require('zlib');
+const ai = require('./ai');
+const { parseGravlCsv } = require('./gravl-csv');
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
+const IMPORT_SECRET = process.env.IMPORT_SECRET || '';
+
+const USER_NAME = 'Jordan';
+const SESSION_COOKIE = 'wo_session';
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const MIN_PASSWORD_LEN = 6;
+
+app.use(express.json({ limit: '2mb' }));
+
+fs.mkdirSync(DATA_DIR, { recursive: true });
+const STORE_FILE = path.join(DATA_DIR, 'store.json');
+const USERS_FILE = path.join(DATA_DIR, 'users.json');
+const SESSIONS_FILE = path.join(DATA_DIR, 'sessions.json');
+
+function readJson(file, fallback) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; }
+}
+function writeJson(file, obj) {
+  const tmp = file + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2));
+  fs.renameSync(tmp, file);
+}
+
+/* ---------- the store: one JSON file, the Space's tables as arrays ---- */
+function emptyStore() {
+  return {
+    profile: null,          // { goal, experience, daysPerWeek, equipment[], limitations, sessionMinutes, createdAt, updatedAt }
+    programs: [],           // { id, name, summary, rationale, weeklySplit, progressionRule, structureJson, isActive, source, createdAt }
+    workouts: [],           // { id, programId, title, focus, dayLabel, status, exercisesJson, aiNote, scheduledFor, durationSec, createdAt, completedAt }
+    adjustments: [],        // { id, workoutId, nextWorkoutId, title, explanation, detailJson, source, createdAt }
+    coachMessages: [],      // { id, role, content, suggestionJson, applied, createdAt }
+    prs: [],                // { exercise, weight, reps, date } — from Gravl import
+    exerciseHistory: {},    // name -> { sessions, lastDate, lastTopWeight, lastSets, maxWeight } — Gravl CSV import
+    nextId: { program: 1, workout: 1, adjustment: 1, coachMessage: 1 },
+  };
+}
+function loadStore() {
+  const s = readJson(STORE_FILE, null);
+  if (!s || typeof s !== 'object') return emptyStore();
+  return Object.assign(emptyStore(), s);
+}
+function saveStore(s) { writeJson(STORE_FILE, s); }
+if (!fs.existsSync(STORE_FILE)) saveStore(emptyStore());
+if (!fs.existsSync(USERS_FILE)) writeJson(USERS_FILE, { [USER_NAME]: null });
+if (!fs.existsSync(SESSIONS_FILE)) writeJson(SESSIONS_FILE, {});
+
+function activeProgram(store) {
+  const act = store.programs.filter(p => p.isActive);
+  return act.length ? act[act.length - 1] : null;
+}
+function datePlus(days) {
+  const d = new Date();
+  d.setDate(d.getDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+function safeParse(raw, fallback) {
+  try { return JSON.parse(raw); } catch { return fallback; }
+}
+
+/* ---------- shared workout helpers (ported from actions.ts) ----------- */
+function toLogged(planned) {
+  return planned.map(ex => ({
+    name: ex.name,
+    muscle: ex.muscle,
+    notes: ex.notes,
+    restSeconds: ex.restSeconds,
+    sets: Array.from({ length: Math.max(1, ex.sets) }, () => ({
+      reps: ex.reps,
+      targetWeight: ex.targetWeight,
+      actualReps: null,
+      actualWeight: null,
+      done: false,
+    })),
+  }));
+}
+
+function createWeekWorkouts(store, programId, gen, startOffset) {
+  const n = gen.days.length;
+  const ids = [];
+  for (let i = 0; i < n; i++) {
+    const day = gen.days[i];
+    const offset = startOffset + (n <= 1 ? i * 2 : Math.round((i * 6) / Math.max(1, n - 1)));
+    const w = {
+      id: store.nextId.workout++,
+      programId,
+      title: day.title,
+      focus: day.focus,
+      dayLabel: day.label,
+      status: 'planned',
+      exercisesJson: JSON.stringify(toLogged(day.exercises)),
+      aiNote: '',
+      scheduledFor: datePlus(offset),
+      durationSec: null,
+      createdAt: new Date().toISOString(),
+      completedAt: null,
+    };
+    store.workouts.push(w);
+    ids.push(w.id);
+  }
+  return ids;
+}
+
+function perfSummary(workout) {
+  const exs = safeParse(workout.exercisesJson, []);
+  return exs
+    .map(ex => {
+      const sets = ex.sets ?? [];
+      const done = sets.filter(s => s.done);
+      const detail = sets
+        .map((s, i) => `set ${i + 1}: target ${s.reps} @ ${s.targetWeight}${s.done ? ` → did ${s.actualReps ?? '?'} reps @ ${s.actualWeight ?? '?'} lb` : ' → NOT completed'}`)
+        .join('; ');
+      return `${ex.name} (${done.length}/${sets.length} sets done): ${detail}`;
+    })
+    .join('\n');
+}
+
+function perfByExercise(workout) {
+  const out = {};
+  for (const ex of safeParse(workout.exercisesJson, [])) {
+    const sets = ex.sets ?? [];
+    const doneSets = sets.filter(s => s.done);
+    const reps = doneSets.map(s => s.actualReps).filter(v => typeof v === 'number');
+    out[ex.name] = {
+      totalSets: sets.length,
+      doneSets: doneSets.length,
+      minReps: reps.length ? Math.min(...reps) : null,
+    };
+  }
+  return out;
+}
+
+function programOut(p) {
+  if (!p) return null;
+  return {
+    id: p.id, name: p.name, summary: p.summary, rationale: p.rationale,
+    weeklySplit: p.weeklySplit, progressionRule: p.progressionRule,
+    structureJson: p.structureJson, source: p.source || 'ai', createdAt: p.createdAt,
+  };
+}
+function workoutOut(w) {
+  return {
+    id: w.id, title: w.title, focus: w.focus, dayLabel: w.dayLabel, status: w.status,
+    exercisesJson: w.exercisesJson, aiNote: w.aiNote, scheduledFor: w.scheduledFor,
+    durationSec: w.durationSec ?? null,
+    completedAt: w.completedAt || null, createdAt: w.createdAt,
+  };
+}
+function bootstrap(store) {
+  const prof = store.profile;
+  return {
+    profile: prof
+      ? {
+          goal: prof.goal, experience: prof.experience, daysPerWeek: prof.daysPerWeek,
+          equipment: prof.equipment || [], limitations: prof.limitations,
+          sessionMinutes: prof.sessionMinutes, source: prof.source || 'onboarding',
+        }
+      : null,
+    program: programOut(activeProgram(store)),
+    workouts: store.workouts.slice().sort((a, b) => a.id - b.id).map(workoutOut),
+    adjustments: store.adjustments.slice().sort((a, b) => b.id - a.id).slice(0, 20)
+      .map(a => ({ id: a.id, title: a.title, explanation: a.explanation, detailJson: a.detailJson, source: a.source || 'ai', createdAt: a.createdAt })),
+    coachMessages: store.coachMessages.slice().sort((a, b) => a.id - b.id).slice(-100)
+      .map(m => ({ id: m.id, role: m.role, content: m.content, suggestionJson: m.suggestionJson, applied: m.applied, createdAt: m.createdAt })),
+    prs: store.prs || [],
+    exerciseHistory: store.exerciseHistory || {},
+    ai: ai.aiStatus(),
+  };
+}
+
+/* ---------- passwords + sessions (investing-app pattern) -------------- */
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
+  return { salt, hash };
+}
+function verifyPassword(password, record) {
+  if (!record || !record.salt || !record.hash) return false;
+  const candidate = crypto.scryptSync(password, record.salt, 64);
+  const stored = Buffer.from(record.hash, 'hex');
+  return candidate.length === stored.length && crypto.timingSafeEqual(candidate, stored);
+}
+function loadUsers() { return readJson(USERS_FILE, {}); }
+
+function loadSessions() {
+  const all = readJson(SESSIONS_FILE, {});
+  const now = Date.now();
+  let pruned = false;
+  for (const [token, s] of Object.entries(all)) {
+    if (!s || typeof s.expires_at !== 'number' || s.expires_at <= now) { delete all[token]; pruned = true; }
+  }
+  if (pruned) writeJson(SESSIONS_FILE, all);
+  return all;
+}
+function createSession() {
+  const token = crypto.randomBytes(32).toString('hex');
+  const sessions = loadSessions();
+  sessions[token] = { user: USER_NAME, created_at: Date.now(), expires_at: Date.now() + SESSION_TTL_MS };
+  writeJson(SESSIONS_FILE, sessions);
+  return token;
+}
+function destroySession(token) {
+  if (!token) return;
+  const sessions = loadSessions();
+  if (sessions[token]) { delete sessions[token]; writeJson(SESSIONS_FILE, sessions); }
+}
+function parseCookies(req) {
+  const out = {};
+  for (const part of String(req.headers.cookie || '').split(';')) {
+    const eq = part.indexOf('=');
+    if (eq > 0) out[part.slice(0, eq).trim()] = decodeURIComponent(part.slice(eq + 1).trim());
+  }
+  return out;
+}
+function signedIn(req) {
+  const token = parseCookies(req)[SESSION_COOKIE];
+  if (!token) return false;
+  const s = loadSessions()[token];
+  return !!(s && s.user === USER_NAME);
+}
+function setSessionCookie(res, token) {
+  res.cookie(SESSION_COOKIE, token, { httpOnly: true, sameSite: 'lax', path: '/', maxAge: SESSION_TTL_MS });
+}
+function requireAuth(req, res, next) {
+  if (!signedIn(req)) {
+    if (req.path.startsWith('/api/')) return res.status(401).json({ error: 'not signed in' });
+    return res.redirect('/login');
+  }
+  next();
+}
+
+/* ---------- pages ------------------------------------------------------ */
+app.get('/login', (req, res) => {
+  if (signedIn(req)) return res.redirect('/');
+  res.sendFile(path.join(__dirname, 'public', 'login.html'));
+});
+app.get('/', requireAuth, (req, res) => {
+  res.sendFile(path.join(__dirname, 'public', 'index.html'));
+});
+app.use(express.static(path.join(__dirname, 'public'), { index: false }));
+
+/* ---------- auth routes ------------------------------------------------- */
+app.get('/api/auth/status', (req, res) => {
+  const users = loadUsers();
+  res.json({
+    me: signedIn(req) ? USER_NAME : null,
+    user: { name: USER_NAME, has_password: !!(users[USER_NAME] && users[USER_NAME].hash) },
+  });
+});
+
+app.post('/api/auth/setup', (req, res) => {
+  const { password } = req.body || {};
+  if (typeof password !== 'string' || password.length < MIN_PASSWORD_LEN) {
+    return res.status(400).json({ error: `password must be at least ${MIN_PASSWORD_LEN} characters` });
+  }
+  const users = loadUsers();
+  if (users[USER_NAME] && users[USER_NAME].hash) {
+    return res.status(409).json({ error: 'password already set — sign in instead' });
+  }
+  users[USER_NAME] = { ...hashPassword(password), set_at: new Date().toISOString() };
+  writeJson(USERS_FILE, users);
+  setSessionCookie(res, createSession());
+  res.json({ ok: true });
+});
+
+app.post('/api/auth/login', (req, res) => {
+  const { password } = req.body || {};
+  const users = loadUsers();
+  if (!users[USER_NAME] || !users[USER_NAME].hash) {
+    return res.status(409).json({ error: 'no password set yet — set one first' });
+  }
+  if (typeof password !== 'string' || !verifyPassword(password, users[USER_NAME])) {
+    return res.status(401).json({ error: 'wrong password' });
+  }
+  setSessionCookie(res, createSession());
+  res.json({ ok: true });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  destroySession(parseCookies(req)[SESSION_COOKIE]);
+  res.clearCookie(SESSION_COOKIE, { path: '/' });
+  res.json({ ok: true });
+});
+
+app.post('/api/auth/change-password', requireAuth, (req, res) => {
+  const { current_password, new_password } = req.body || {};
+  if (typeof new_password !== 'string' || new_password.length < MIN_PASSWORD_LEN) {
+    return res.status(400).json({ error: `new password must be at least ${MIN_PASSWORD_LEN} characters` });
+  }
+  const users = loadUsers();
+  if (typeof current_password !== 'string' || !verifyPassword(current_password, users[USER_NAME])) {
+    return res.status(401).json({ error: 'current password is wrong' });
+  }
+  users[USER_NAME] = { ...hashPassword(new_password), set_at: new Date().toISOString() };
+  writeJson(USERS_FILE, users);
+  res.json({ ok: true });
+});
+
+/* ---------- app routes (the Space's actions, 1:1) ----------------------- */
+app.get('/api/bootstrap', requireAuth, (req, res) => {
+  res.json(bootstrap(loadStore()));
+});
+
+function validOnboarding(b) {
+  return b && typeof b.goal === 'string' && b.goal.length >= 1
+    && typeof b.experience === 'string' && b.experience.length >= 1
+    && Number.isInteger(b.daysPerWeek) && b.daysPerWeek >= 1 && b.daysPerWeek <= 7
+    && Array.isArray(b.equipment)
+    && typeof b.limitations === 'string'
+    && Number.isInteger(b.sessionMinutes) && b.sessionMinutes >= 20 && b.sessionMinutes <= 180;
+}
+
+async function installProgram(store, gen, source) {
+  for (const p of store.programs) p.isActive = 0;
+  store.workouts = store.workouts.filter(w => w.status !== 'planned' && w.status !== 'active');
+  const prog = {
+    id: store.nextId.program++,
+    name: gen.name, summary: gen.summary, rationale: gen.rationale,
+    weeklySplit: gen.weeklySplit, progressionRule: gen.progressionRule,
+    structureJson: JSON.stringify(gen.days), isActive: 1, source,
+    createdAt: new Date().toISOString(),
+  };
+  store.programs.push(prog);
+  createWeekWorkouts(store, prog.id, gen, 0);
+  return prog;
+}
+
+app.post('/api/onboarding', requireAuth, async (req, res) => {
+  const args = req.body || {};
+  if (!validOnboarding(args)) return res.status(400).json({ error: 'onboarding answers are incomplete or out of range' });
+  let gen;
+  try {
+    gen = await ai.generateProgram(args, {});
+  } catch (e) {
+    return res.status(502).json({ error: `program generation failed: ${e.message}` });
+  }
+  const store = loadStore();
+  const now = new Date().toISOString();
+  store.profile = {
+    goal: args.goal, experience: args.experience, daysPerWeek: args.daysPerWeek,
+    equipment: args.equipment, limitations: args.limitations, sessionMinutes: args.sessionMinutes,
+    createdAt: (store.profile && store.profile.createdAt) || now, updatedAt: now,
+  };
+  const prog = await installProgram(store, gen.program, gen.source);
+  store.coachMessages.push({
+    id: store.nextId.coachMessage++, role: 'assistant',
+    content: `Your program is built: ${gen.program.name}. ${gen.program.rationale} Ask me anything about it — why an exercise is in there, swaps, soreness, whatever comes up in the gym.`,
+    suggestionJson: '', applied: 0, createdAt: now,
+  });
+  saveStore(store);
+  res.json({ ok: true, programName: prog.name });
+});
+
+app.post('/api/regenerate', requireAuth, async (req, res) => {
+  const steer = typeof (req.body || {}).steer === 'string' ? req.body.steer.slice(0, 500) : '';
+  const store0 = loadStore();
+  if (!store0.profile) return res.status(400).json({ error: 'Complete onboarding first.' });
+  const recent = store0.workouts.filter(w => w.status === 'completed').slice(-4).reverse();
+  const history = recent.map(w => `${w.title} — ${perfSummary(w)}`).join('\n\n') || 'No completed workouts yet.';
+  let gen;
+  try {
+    gen = await ai.generateProgram(store0.profile, { regenerate: true, steer, historyText: history });
+  } catch (e) {
+    return res.status(502).json({ error: `program generation failed: ${e.message}` });
+  }
+  const store = loadStore();
+  const prog = await installProgram(store, gen.program, gen.source);
+  saveStore(store);
+  res.json({ ok: true, programName: prog.name });
+});
+
+function findWorkout(store, id) { return store.workouts.find(w => w.id === Number(id)) || null; }
+
+app.post('/api/workouts/:id/start', requireAuth, (req, res) => {
+  const store = loadStore();
+  const w = findWorkout(store, req.params.id);
+  if (!w) return res.status(404).json({ error: 'Workout not found.' });
+  for (const x of store.workouts) if (x.status === 'active') x.status = 'planned';
+  w.status = 'active';
+  saveStore(store);
+  res.json({ ok: true });
+});
+
+app.post('/api/workouts/:id/update', requireAuth, (req, res) => {
+  const store = loadStore();
+  const w = findWorkout(store, req.params.id);
+  if (!w) return res.status(404).json({ error: 'Workout not found.' });
+  if (typeof (req.body || {}).exercisesJson !== 'string') return res.status(400).json({ error: 'exercisesJson is required' });
+  w.exercisesJson = req.body.exercisesJson;
+  saveStore(store);
+  res.json({ ok: true });
+});
+
+app.post('/api/workouts/:id/complete', requireAuth, async (req, res) => {
+  const durationSec = Number.isInteger((req.body || {}).durationSec) ? Math.min(86400, Math.max(0, req.body.durationSec)) : 0;
+  const store = loadStore();
+  const workout = findWorkout(store, req.params.id);
+  if (!workout) return res.status(404).json({ error: 'Workout not found.' });
+  workout.status = 'completed';
+  workout.completedAt = new Date().toISOString();
+  workout.durationSec = durationSec || null;
+
+  // Find or create the next planned workout (new week cloned from the
+  // program when this week is done) — same flow as the Space.
+  let next = store.workouts.filter(w => w.status === 'planned').sort((a, b) => a.id - b.id)[0] || null;
+  if (!next) {
+    const prog = activeProgram(store);
+    if (prog) {
+      const days = safeParse(prog.structureJson, []);
+      if (days.length) {
+        createWeekWorkouts(store, prog.id, {
+          name: prog.name, summary: prog.summary, rationale: prog.rationale,
+          weeklySplit: prog.weeklySplit, progressionRule: prog.progressionRule, days,
+        }, 1);
+        next = store.workouts.filter(w => w.status === 'planned').sort((a, b) => a.id - b.id)[0] || null;
+      }
+    }
+  }
+  if (!next) { saveStore(store); return res.json({ ok: true, adaptation: null }); }
+
+  const nextPlanned = safeParse(next.exercisesJson, []).map(e => ({
+    name: e.name, muscle: e.muscle, sets: (e.sets ?? []).length || 3,
+    reps: e.sets?.[0]?.reps ?? '8-10', targetWeight: e.sets?.[0]?.targetWeight ?? 'RPE 7',
+    restSeconds: e.restSeconds ?? 90, notes: e.notes ?? '',
+  }));
+
+  let adapted;
+  try {
+    adapted = await ai.adaptNextSession({
+      profile: store.profile,
+      completedWorkout: { title: workout.title, focus: workout.focus, perfByExercise: perfByExercise(workout) },
+      perfText: perfSummary(workout),
+      nextWorkout: { title: next.title, focus: next.focus },
+      nextPlanned,
+    });
+  } catch {
+    saveStore(store);
+    return res.json({ ok: true, adaptation: null });
+  }
+
+  next.exercisesJson = JSON.stringify(toLogged(adapted.adaptation.nextExercises));
+  next.aiNote = adapted.adaptation.explanation;
+  store.adjustments.push({
+    id: store.nextId.adjustment++,
+    workoutId: workout.id, nextWorkoutId: next.id,
+    title: `Next session adjusted: ${next.title}`,
+    explanation: adapted.adaptation.explanation,
+    detailJson: JSON.stringify(adapted.adaptation.changes),
+    source: adapted.source,
+    createdAt: new Date().toISOString(),
+  });
+  saveStore(store);
+  res.json({
+    ok: true,
+    adaptation: {
+      explanation: adapted.adaptation.explanation,
+      nextTitle: next.title,
+      changesJson: JSON.stringify(adapted.adaptation.changes),
+    },
+  });
+});
+
+app.post('/api/workouts/:id/skip', requireAuth, (req, res) => {
+  const store = loadStore();
+  const w = findWorkout(store, req.params.id);
+  if (!w) return res.status(404).json({ error: 'Workout not found.' });
+  w.status = 'skipped';
+  saveStore(store);
+  res.json({ ok: true });
+});
+
+app.delete('/api/workouts/:id', requireAuth, (req, res) => {
+  const store = loadStore();
+  store.workouts = store.workouts.filter(w => w.id !== Number(req.params.id));
+  saveStore(store);
+  res.json({ ok: true });
+});
+
+app.post('/api/coach/send', requireAuth, async (req, res) => {
+  const content = (req.body || {}).content;
+  if (typeof content !== 'string' || content.length < 1 || content.length > 2000) {
+    return res.status(400).json({ error: 'content must be 1-2000 characters' });
+  }
+  const store = loadStore();
+  store.coachMessages.push({
+    id: store.nextId.coachMessage++, role: 'user', content, suggestionJson: '', applied: 0,
+    createdAt: new Date().toISOString(),
+  });
+
+  const prof = store.profile;
+  const prog = activeProgram(store);
+  const active = store.workouts.find(w => w.status === 'active');
+  const planned = store.workouts.filter(w => w.status === 'planned').sort((a, b) => a.id - b.id)[0];
+  const target = active || planned || null;
+  const recentDone = store.workouts.filter(w => w.status === 'completed').slice(-3).reverse();
+  const convo = store.coachMessages.slice(-9).map(m => `${m.role === 'user' ? 'Athlete' : 'Coach'}: ${m.content}`).join('\n');
+  const targetDesc = target
+    ? `"${target.title}" (${target.focus}) — ${safeParse(target.exercisesJson, []).map(e => `${e.name} ${(e.sets ?? []).length}×${e.sets?.[0]?.reps ?? ''} @ ${e.sets?.[0]?.targetWeight ?? ''}`).join('; ')}`
+    : 'No upcoming workout scheduled.';
+
+  let result;
+  try {
+    result = await ai.coachReply({
+      profile: prof, program: prog, target, targetDesc,
+      recentDoneText: recentDone.map(w => `${w.title} on ${(w.completedAt || '').slice(0, 10)}`).join('; '),
+      convoText: convo,
+    });
+  } catch (e) {
+    saveStore(store);
+    return res.status(502).json({ error: `coach failed: ${e.message}` });
+  }
+
+  const suggestion =
+    result.actionType !== 'none' && result.updatedExercises && result.updatedExercises.length && target
+      ? JSON.stringify({ workoutId: target.id, workoutTitle: target.title, exercises: result.updatedExercises, actionType: result.actionType })
+      : '';
+  store.coachMessages.push({
+    id: store.nextId.coachMessage++, role: 'assistant', content: result.reply,
+    suggestionJson: suggestion, applied: 0, createdAt: new Date().toISOString(),
+  });
+  saveStore(store);
+  res.json({ ok: true });
+});
+
+app.post('/api/coach/apply', requireAuth, (req, res) => {
+  const store = loadStore();
+  const msg = store.coachMessages.find(m => m.id === Number((req.body || {}).messageId));
+  if (!msg || !msg.suggestionJson) return res.status(400).json({ error: 'No suggestion on that message.' });
+  const s = safeParse(msg.suggestionJson, { workoutId: 0, exercises: [] });
+  if (!s.workoutId) return res.status(400).json({ error: 'Suggestion has no target workout.' });
+  const w = findWorkout(store, s.workoutId);
+  if (!w) return res.status(404).json({ error: 'Workout not found.' });
+  w.exercisesJson = JSON.stringify(toLogged(s.exercises));
+  w.aiNote = 'Adjusted by your AI coach from your conversation.';
+  msg.applied = 1;
+  saveStore(store);
+  res.json({ ok: true });
+});
+
+app.post('/api/substitutions', requireAuth, async (req, res) => {
+  const b = req.body || {};
+  if (typeof b.exerciseName !== 'string' || !b.exerciseName || typeof b.reason !== 'string' || !b.reason || b.reason.length > 300) {
+    return res.status(400).json({ error: 'exerciseName and a short reason are required' });
+  }
+  const store = loadStore();
+  try {
+    const result = await ai.substitutions({
+      exerciseName: b.exerciseName,
+      muscle: typeof b.muscle === 'string' ? b.muscle : '',
+      reason: b.reason,
+      equipment: store.profile ? store.profile.equipment : [],
+      limitations: store.profile ? store.profile.limitations : '',
+      experience: store.profile ? store.profile.experience : 'intermediate',
+    });
+    res.json({ alternatives: result.alternatives, source: result.source });
+  } catch (e) {
+    res.status(502).json({ error: `substitutions failed: ${e.message}` });
+  }
+});
+
+app.post('/api/replace-exercise', requireAuth, (req, res) => {
+  const b = req.body || {};
+  const store = loadStore();
+  const w = findWorkout(store, b.workoutId);
+  if (!w) return res.status(404).json({ error: 'Workout not found.' });
+  const exs = safeParse(w.exercisesJson, []);
+  const idx = exs.findIndex(e => e.name === b.oldName);
+  if (idx < 0) return res.status(400).json({ error: 'Exercise not found in workout.' });
+  const old = exs[idx];
+  const sets = Number.isInteger(b.sets) ? Math.min(10, Math.max(1, b.sets)) : (old.sets || []).length || 3;
+  exs[idx] = {
+    name: String(b.newName || ''), muscle: String(b.muscle || ''),
+    notes: b.cue || `Substitute for ${b.oldName}`,
+    restSeconds: old.restSeconds ?? 90,
+    sets: Array.from({ length: sets }, (_, i) => ({
+      reps: String(b.reps || '8-12'),
+      targetWeight: old.sets?.[i]?.targetWeight ?? 'RPE 7',
+      actualReps: null, actualWeight: null, done: false,
+    })),
+  };
+  w.exercisesJson = JSON.stringify(exs);
+  saveStore(store);
+  res.json({ ok: true });
+});
+
+app.post('/api/reset', requireAuth, (req, res) => {
+  const store = emptyStore();
+  saveStore(store);
+  res.json({ ok: true });
+});
+
+/* ---------- Gravl import ------------------------------------------------
+ * Accepts Jordan's Gravl data as one JSON document and loads it as his
+ * starting data: profile (skips onboarding), program (becomes active,
+ * first week of planned workouts is built from its days), history (past
+ * workouts, stored as completed), prs (personal records).
+ *
+ * Doors: a signed-in session, OR the x-import-secret header matching
+ * the IMPORT_SECRET env var (for the data-gathering task to feed it).
+ * The same shape dropped at DATA_DIR/import.json is applied once at
+ * boot (only while no profile exists yet) and renamed to
+ * import.applied.json so it never applies twice.
+ * Full shape: README.md, "Gravl import". */
+function importAllowed(req) {
+  if (signedIn(req)) return true;
+  if (IMPORT_SECRET && req.get('x-import-secret') === IMPORT_SECRET) return true;
+  return false;
+}
+
+function validPlannedExercise(e) {
+  return e && typeof e.name === 'string' && typeof e.muscle === 'string'
+    && Number.isFinite(e.sets) && typeof e.reps === 'string'
+    && typeof e.targetWeight === 'string' && Number.isFinite(e.restSeconds)
+    && typeof e.notes === 'string';
+}
+
+function applyImport(store, doc) {
+  const counts = { profile: false, program: null, programDays: 0, history: 0, prs: 0, exerciseHistory: 0 };
+  if (!doc || typeof doc !== 'object') throw new Error('import document must be a JSON object');
+
+  // A profile derived from real data (the Gravl CSV export proves
+  // training frequency and session length, nothing more). Stored
+  // as-is: goal/experience/equipment/limitations stay blank rather
+  // than guessed, and the app does not gate on them once a program
+  // exists. Jordan can fill the real answers in via Edit my answers.
+  if (doc.profileDerived !== undefined && doc.profileDerived) {
+    const now = new Date().toISOString();
+    const d = doc.profileDerived;
+    store.profile = {
+      goal: String(d.goal || ''), experience: String(d.experience || ''),
+      daysPerWeek: Number.isInteger(d.daysPerWeek) ? d.daysPerWeek : 3,
+      equipment: Array.isArray(d.equipment) ? d.equipment : [],
+      limitations: String(d.limitations || ''),
+      sessionMinutes: Number.isInteger(d.sessionMinutes) ? d.sessionMinutes : 60,
+      source: 'gravl-csv',
+      createdAt: (store.profile && store.profile.createdAt) || now, updatedAt: now,
+    };
+    counts.profile = true;
+  }
+
+  if (doc.profile !== undefined) {
+    if (!validOnboarding(doc.profile)) throw new Error('import.profile does not match the onboarding shape');
+    const now = new Date().toISOString();
+    store.profile = {
+      goal: doc.profile.goal, experience: doc.profile.experience, daysPerWeek: doc.profile.daysPerWeek,
+      equipment: doc.profile.equipment, limitations: doc.profile.limitations,
+      sessionMinutes: doc.profile.sessionMinutes,
+      createdAt: (store.profile && store.profile.createdAt) || now, updatedAt: now,
+    };
+    counts.profile = true;
+  }
+
+  if (doc.program !== undefined) {
+    const p = doc.program;
+    if (!p || typeof p.name !== 'string' || !Array.isArray(p.days) || !p.days.length) {
+      throw new Error('import.program needs a name and a non-empty days array');
+    }
+    for (const day of p.days) {
+      if (!day || typeof day.label !== 'string' || typeof day.title !== 'string' || !Array.isArray(day.exercises)) {
+        throw new Error('each import.program day needs label, title, and exercises');
+      }
+      for (const ex of day.exercises) {
+        if (!validPlannedExercise(ex)) throw new Error(`import.program exercise "${ex && ex.name}" is missing fields (name, muscle, sets, reps, targetWeight, restSeconds, notes)`);
+      }
+    }
+    const prog = {
+      id: store.nextId.program++,
+      name: p.name, summary: String(p.summary || ''), rationale: String(p.rationale || ''),
+      weeklySplit: String(p.weeklySplit || ''), progressionRule: String(p.progressionRule || ''),
+      structureJson: JSON.stringify(p.days), isActive: 1, source: 'import',
+      createdAt: new Date().toISOString(),
+    };
+    for (const x of store.programs) x.isActive = 0;
+    store.programs.push(prog);
+    store.workouts = store.workouts.filter(w => w.status !== 'planned' && w.status !== 'active');
+    createWeekWorkouts(store, prog.id, { days: p.days }, 0);
+    counts.program = p.name;
+    counts.programDays = p.days.length;
+  }
+
+  if (doc.history !== undefined) {
+    if (!Array.isArray(doc.history)) throw new Error('import.history must be an array');
+    const prog = activeProgram(store);
+    for (const h of doc.history) {
+      if (!h || typeof h.title !== 'string' || !Array.isArray(h.exercises)) {
+        throw new Error('each import.history entry needs a title and exercises');
+      }
+      const exercises = h.exercises.map(ex => ({
+        name: String(ex.name || ''), muscle: String(ex.muscle || ''), notes: String(ex.notes || ''),
+        restSeconds: Number.isFinite(ex.restSeconds) ? ex.restSeconds : 90,
+        sets: (Array.isArray(ex.sets) ? ex.sets : []).map(s => ({
+          reps: String(s.reps ?? ''), targetWeight: String(s.targetWeight ?? ''),
+          actualReps: typeof s.actualReps === 'number' ? s.actualReps : null,
+          actualWeight: typeof s.actualWeight === 'number' ? s.actualWeight : null,
+          done: !!s.done,
+          ...(typeof s.setType === 'string' ? { setType: s.setType } : {}),
+        })),
+      }));
+      const completedAt = h.completedAt && !Number.isNaN(Date.parse(h.completedAt))
+        ? new Date(h.completedAt).toISOString() : new Date().toISOString();
+      store.workouts.push({
+        id: store.nextId.workout++,
+        programId: prog ? prog.id : null,
+        title: h.title, focus: String(h.focus || ''), dayLabel: String(h.dayLabel || ''),
+        status: 'completed', exercisesJson: JSON.stringify(exercises), aiNote: '',
+        scheduledFor: completedAt.slice(0, 10),
+        durationSec: Number.isFinite(h.durationSec) ? h.durationSec : null,
+        createdAt: completedAt, completedAt,
+      });
+      counts.history++;
+    }
+  }
+
+  if (doc.prs !== undefined) {
+    if (!Array.isArray(doc.prs)) throw new Error('import.prs must be an array');
+    store.prs = doc.prs
+      .filter(p => p && typeof p.exercise === 'string' && Number.isFinite(p.weight))
+      .map(p => ({
+        exercise: p.exercise, weight: p.weight,
+        reps: Number.isFinite(p.reps) ? p.reps : null,
+        date: typeof p.date === 'string' ? p.date : '',
+      }));
+    counts.prs = store.prs.length;
+  }
+
+  if (doc.exerciseHistory !== undefined) {
+    if (!doc.exerciseHistory || typeof doc.exerciseHistory !== 'object' || Array.isArray(doc.exerciseHistory)) {
+      throw new Error('import.exerciseHistory must be an object keyed by exercise name');
+    }
+    store.exerciseHistory = doc.exerciseHistory;
+    counts.exerciseHistory = Object.keys(doc.exerciseHistory).length;
+  }
+  return counts;
+}
+
+app.post('/api/import', (req, res) => {
+  if (!importAllowed(req)) {
+    if (!IMPORT_SECRET && !signedIn(req)) {
+      return res.status(401).json({ error: 'sign in, or set IMPORT_SECRET on the server and send it as the x-import-secret header' });
+    }
+    return res.status(401).json({ error: 'not authorized to import' });
+  }
+  const store = loadStore();
+  try {
+    const counts = applyImport(store, req.body);
+    saveStore(store);
+    res.json({ ok: true, imported: counts });
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+// Gravl's own CSV export, wired straight in: history (every session,
+// set-level), derived PRs, per-exercise history + current working
+// weights, and his current rotation reconstructed from the most
+// recent ~3 weeks. Same doors as /api/import. Body: the raw CSV as
+// text/csv, or JSON { "csv": "<file contents>" }.
+app.post('/api/import/gravl-csv', express.text({ type: 'text/csv', limit: '10mb' }), (req, res) => {
+  if (!importAllowed(req)) {
+    return res.status(401).json({ error: 'sign in, or set IMPORT_SECRET on the server and send it as the x-import-secret header' });
+  }
+  const text = typeof req.body === 'string' ? req.body : (req.body && typeof req.body.csv === 'string' ? req.body.csv : '');
+  if (!text) return res.status(400).json({ error: 'send the CSV file as a text/csv body, or JSON { "csv": "..." }' });
+  let parsed;
+  try {
+    parsed = parseGravlCsv(text);
+  } catch (e) {
+    return res.status(400).json({ error: e.message });
+  }
+  const store = loadStore();
+  try {
+    const counts = applyImport(store, {
+      profileDerived: parsed.profile,
+      program: parsed.program,
+      history: parsed.history,
+      prs: parsed.prs,
+      exerciseHistory: parsed.exerciseHistory,
+    });
+    saveStore(store);
+    res.json({ ok: true, imported: counts, stats: parsed.stats });
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+// Boot-time seed file: DATA_DIR/import.json, applied once while the
+// store has no profile, then renamed so it never applies twice.
+(function seedImport() {
+  const file = path.join(DATA_DIR, 'import.json');
+  if (!fs.existsSync(file)) return;
+  const store = loadStore();
+  if (store.profile) return;
+  try {
+    const counts = applyImport(store, readJson(file, null));
+    saveStore(store);
+    fs.renameSync(file, path.join(DATA_DIR, 'import.applied.json'));
+    console.log('Applied DATA_DIR/import.json at boot:', JSON.stringify(counts));
+  } catch (e) {
+    console.error('DATA_DIR/import.json could not be applied (left in place):', e.message);
+  }
+})();
+
+// Boot-time Gravl seed: DATA_DIR/gravl.csv, applied once while the
+// store holds no workouts, then renamed so it never applies twice.
+(function seedGravl() {
+  const file = path.join(DATA_DIR, 'gravl.csv');
+  if (!fs.existsSync(file)) return;
+  const store = loadStore();
+  if (store.workouts.length) return;
+  try {
+    const parsed = parseGravlCsv(fs.readFileSync(file, 'utf8'));
+    const counts = applyImport(store, {
+      profileDerived: parsed.profile,
+      program: parsed.program,
+      history: parsed.history,
+      prs: parsed.prs,
+      exerciseHistory: parsed.exerciseHistory,
+    });
+    saveStore(store);
+    fs.renameSync(file, path.join(DATA_DIR, 'gravl.applied.csv'));
+    console.log('Applied DATA_DIR/gravl.csv at boot:', JSON.stringify(counts), JSON.stringify(parsed.stats));
+  } catch (e) {
+    console.error('DATA_DIR/gravl.csv could not be applied (left in place):', e.message);
+  }
+})();
+
+/* ---------- PWA shell: manifest, service worker, icons ------------------
+ * Same approach as the investing app: icons generated in memory with
+ * stdlib zlib (lime bars climbing on near-black — the workout app's
+ * colors) so no binary files ever enter the repo. */
+const CRC_TABLE = (() => {
+  const table = new Int32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+    table[n] = c;
+  }
+  return table;
+})();
+function crc32(buf) {
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xFF] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+function pngChunk(type, data) {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const body = Buffer.concat([Buffer.from(type, 'ascii'), data]);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(body), 0);
+  return Buffer.concat([len, body, crc]);
+}
+function makeIconPng(size) {
+  const rgba = Buffer.alloc(size * size * 4);
+  const setPx = (x, y, r, g, b) => {
+    if (x < 0 || y < 0 || x >= size || y >= size) return;
+    const i = (y * size + x) * 4;
+    rgba[i] = r; rgba[i + 1] = g; rgba[i + 2] = b; rgba[i + 3] = 255;
+  };
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) setPx(x, y, 17, 19, 20); // near-black
+  // A barbell: center bar, two plates each side, lime on dark.
+  const midY = Math.round(size * 0.50);
+  const barH = Math.max(2, Math.round(size * 0.045));
+  for (let x = Math.round(size * 0.08); x < Math.round(size * 0.92); x++)
+    for (let y = midY - Math.floor(barH / 2); y < midY + Math.ceil(barH / 2); y++) setPx(x, y, 184, 230, 46);
+  const plate = (cx, halfW, halfH) => {
+    for (let x = cx - halfW; x <= cx + halfW; x++)
+      for (let y = midY - halfH; y <= midY + halfH; y++) setPx(x, y, 184, 230, 46);
+  };
+  plate(Math.round(size * 0.30), Math.round(size * 0.045), Math.round(size * 0.26));
+  plate(Math.round(size * 0.41), Math.round(size * 0.035), Math.round(size * 0.18));
+  plate(Math.round(size * 0.70), Math.round(size * 0.045), Math.round(size * 0.26));
+  plate(Math.round(size * 0.59), Math.round(size * 0.035), Math.round(size * 0.18));
+  const raw = Buffer.alloc((size * 4 + 1) * size);
+  for (let y = 0; y < size; y++) {
+    raw[y * (size * 4 + 1)] = 0;
+    rgba.copy(raw, y * (size * 4 + 1) + 1, y * size * 4, (y + 1) * size * 4);
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(size, 0);
+  ihdr.writeUInt32BE(size, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', zlib.deflateSync(raw, { level: 9 })),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+const iconCache = {};
+function iconPng(size) {
+  if (!iconCache[size]) iconCache[size] = makeIconPng(size);
+  return iconCache[size];
+}
+app.get('/icons/icon-192.png', (req, res) => res.type('png').send(iconPng(192)));
+app.get('/icons/icon-512.png', (req, res) => res.type('png').send(iconPng(512)));
+app.get('/icons/apple-touch-icon.png', (req, res) => res.type('png').send(iconPng(180)));
+app.get('/apple-touch-icon.png', (req, res) => res.type('png').send(iconPng(180)));
+
+const MANIFEST = {
+  name: 'Workout',
+  short_name: 'Workout',
+  description: "Jordan's workout app — AI-built program, set-by-set logging, AI coach.",
+  start_url: '/',
+  scope: '/',
+  display: 'standalone',
+  background_color: '#111314',
+  theme_color: '#111314',
+  icons: [
+    { src: '/icons/icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
+    { src: '/icons/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
+  ],
+};
+app.get('/manifest.webmanifest', (req, res) => {
+  res.set('Content-Type', 'application/manifest+json').send(JSON.stringify(MANIFEST, null, 2));
+});
+app.get('/sw.js', (req, res) => {
+  res.set('Content-Type', 'application/javascript').set('Cache-Control', 'no-cache');
+  res.sendFile(path.join(__dirname, 'public', 'sw.js'));
+});
+
+app.listen(PORT, () => {
+  const s = ai.aiStatus();
+  console.log(`Workout app on port ${PORT} (data: ${DATA_DIR}) — AI: ${s.live ? `${s.provider}/${s.model}` : 'not connected (built-in fallbacks)'}`);
+});
