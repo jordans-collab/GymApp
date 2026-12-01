@@ -234,6 +234,30 @@ console.log('— real Gravl CSV export —');
     }
     check('planned week built from the rotation', r.json.workouts.filter(w => w.status === 'planned').length === days.length);
     check('derived profile: no invented goal', r.json.profile.source === 'gravl-csv' && r.json.profile.goal === '' && r.json.profile.daysPerWeek >= 1);
+
+    // Belt Squat seed (Jordan's new exercise, 2026-12-01): appended to
+    // the Lower Body day of the imported rotation and to the planned
+    // Lower Body session — an addition only; history/PRs untouched;
+    // exactly once even after a re-read.
+    const belt = lowerDay && lowerDay.exercises.find(e => e.name === 'Belt Squat');
+    check('Belt Squat seeded into the rotation Lower Body day', !!belt
+      && belt.sets === 4 && belt.reps === '8-12' && belt.targetWeight === '180 lb' && belt.restSeconds === 120,
+      JSON.stringify(belt));
+    check('Belt Squat is an addition — original leg exercises kept', !!lowerDay
+      && ['Barbell Lunge', 'Leg Extension', 'Seated Leg Curl', 'Belt squat deadlift'].every(n => lowerDay.exercises.some(e => e.name === n)));
+    const plannedLower = r.json.workouts.find(w => w.status === 'planned' && w.title === 'Lower Body + Core');
+    const plannedBelt = plannedLower && JSON.parse(plannedLower.exercisesJson).find(e => e.name === 'Belt Squat');
+    check('Belt Squat in the planned Lower Body session (4 sets, 8-12 @ 180 lb)', !!plannedBelt
+      && plannedBelt.sets.length === 4 && plannedBelt.sets.every(s => s.reps === '8-12' && s.targetWeight === '180 lb' && s.done === false),
+      JSON.stringify(plannedBelt && plannedBelt.sets));
+    check('PRs untouched by the seed (106)', r.json.prs.length === 106, `got ${r.json.prs.length}`);
+
+    r = await api('GET', '/api/bootstrap');
+    const daysAgain = JSON.parse(r.json.program.structureJson);
+    const lowerAgain = daysAgain.find(d => d.title === 'Lower Body + Core');
+    check('Belt Squat seed is idempotent (still exactly one)', !!lowerAgain
+      && lowerAgain.exercises.filter(e => e.name === 'Belt Squat').length === 1);
+    check('history still 75 completed after re-read', r.json.workouts.filter(w => w.status === 'completed').length === 75);
   } finally { proc.kill(); }
 }
 

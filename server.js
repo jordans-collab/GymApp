@@ -88,6 +88,7 @@ function loadStore(owner) {
   const s = Object.assign(emptyStore(), raw && typeof raw === 'object' ? raw : {});
   storeOwners.set(s, owner);
   seedGravlSettings(s);
+  seedBeltSquat(s);
   return s;
 }
 function saveStore(s) {
@@ -180,6 +181,49 @@ function seedGravlSettings(s) {
   Object.assign(p, GRAVL_SETTINGS_SEED);
   if (!p.experience) p.experience = 'Advanced — 3+ years';
   p.settingsV2 = true;
+  try { saveStore(s); } catch { /* owner not wired yet (boot seed paths) — the in-memory copy still applies */ }
+}
+
+/* ---------- one-time seed: Belt Squat joins Jordan's rotation --------
+ * Jordan created a new exercise — the belt squat on the belt squat
+ * machine — and asked for it in his routine (2026-12-01, with a form
+ * video: belt + chain on the platform, deep squat, holding the support
+ * handles). His program is the Gravl-imported rotation, so this seed
+ * appends Belt Squat to its Lower Body day: in the program structure
+ * (every future week is cloned from it, so it recurs) and in the
+ * currently planned Lower Body session (so it is there at his next
+ * leg day). It is an addition only — no exercise is replaced, and
+ * history, PRs, and exercise history are never touched.
+ * Guarded to the Gravl-imported program (profile source 'gravl-csv',
+ * program source 'import') so it can never fire for another account
+ * or for a regenerated program, marked on the program record so it
+ * runs exactly once, and a no-op if Belt Squat is already there. */
+const BELT_SQUAT = {
+  name: 'Belt Squat', muscle: 'Quads', sets: 4, reps: '8-12',
+  targetWeight: '180 lb', restSeconds: 120,
+  notes: 'Belt squat machine, total load — a starting weight the coach will progress. Belt low on the hips, chest tall, sit between your heels, drive through mid-foot.',
+};
+function seedBeltSquat(s) {
+  const p = s.profile;
+  if (!p || p.source !== 'gravl-csv') return;
+  const prog = activeProgram(s);
+  if (!prog || prog.source !== 'import' || prog.beltSquatSeeded) return;
+  const days = safeParse(prog.structureJson, []);
+  const day = days.find(d => d && /lower|leg/i.test(d.title || ''))
+    || days.find(d => d && Array.isArray(d.exercises) && d.exercises.some(e => e && e.name === 'Leg Extension'));
+  if (!day || !Array.isArray(day.exercises)) return;
+  if (!day.exercises.some(e => e && e.name === BELT_SQUAT.name)) {
+    day.exercises.push({ ...BELT_SQUAT });
+    prog.structureJson = JSON.stringify(days);
+  }
+  for (const w of s.workouts) {
+    if (w.programId !== prog.id || w.status !== 'planned') continue;
+    if (w.dayLabel !== day.label || w.title !== day.title) continue;
+    const exs = safeParse(w.exercisesJson, []);
+    if (exs.some(e => e && e.name === BELT_SQUAT.name)) continue;
+    w.exercisesJson = JSON.stringify([...exs, ...toLogged([{ ...BELT_SQUAT }])]);
+  }
+  prog.beltSquatSeeded = true;
   try { saveStore(s); } catch { /* owner not wired yet (boot seed paths) — the in-memory copy still applies */ }
 }
 
@@ -1139,6 +1183,22 @@ app.post('/api/import/gravl-csv', express.text({ type: 'text/csv', limit: '10mb'
     console.log('Applied DATA_DIR/gravl.csv at boot:', JSON.stringify(counts), JSON.stringify(parsed.stats));
   } catch (e) {
     console.error('DATA_DIR/gravl.csv could not be applied (left in place):', e.message);
+  }
+})();
+
+// Boot-time application of the per-store seeds for the Gravl claim
+// owner's account: loadStore runs the seeds (Gravl settings, Belt
+// Squat) and this persists the result, so a deploy applies them
+// immediately instead of waiting for the owner's next request. The
+// seeds are guarded and idempotent — a no-op once applied.
+(function applyOwnerSeeds() {
+  try {
+    const meta = loadUsers().meta;
+    const owner = meta && meta.gravlClaimedBy;
+    if (!owner) return;
+    saveStore(loadStore(owner));
+  } catch (e) {
+    console.error('Owner seed application at boot failed:', e.message);
   }
 })();
 
