@@ -753,5 +753,58 @@ console.log('— settings feed generation + coach context (Meta mock) —');
   } finally { proc.kill(); mock.close(); }
 }
 
+/* =============== 11. share a finished workout =============== */
+console.log('— share (completion flash share button + text builder + fallback) —');
+{
+  const { proc, base } = await boot(18751, tmp('share'));
+  try {
+    const clientRes = await fetch(`${base}/app.js`);
+    const clientJs = await clientRes.text();
+    check('share: served client carries the builder + flash wiring',
+      clientRes.status === 200 && clientJs.includes('function buildShareText(') && clientJs.includes('buildShareText(state.shareInfo') && clientJs.includes('state.shareInfo'),
+      `status ${clientRes.status}`);
+    check('share: completion flash renders the Share button', clientJs.includes("'Share this workout'") && clientJs.includes("class: 'btn-mid'"));
+    check('share: native share sheet wired, cancel-safe', clientJs.includes('navigator.share') && clientJs.includes('AbortError'));
+    check('share: fallback exists when navigator.share is undefined',
+      clientJs.includes('state.shareFallback = true') && clientJs.includes('sms:?&body=') && clientJs.includes("'Text it'")
+      && clientJs.includes('copyTextToClipboard') && clientJs.includes('Copied — paste it anywhere'));
+
+    // Behavioral: run the real builder out of the served client.
+    const fnStart = clientJs.indexOf('function buildShareText(');
+    const fnEnd = clientJs.indexOf('/* ---------- global state', fnStart);
+    const buildShareText = new Function(`${clientJs.slice(fnStart, fnEnd)}; return buildShareText;`)();
+    const prs = [
+      { exercise: 'Leg Press', weight: 850, reps: 8, date: '2026-11-30' },
+      { exercise: 'Barbell Bench Press', weight: 225, reps: 8, date: '2026-11-20' },
+    ];
+    const prText = buildShareText({
+      title: 'Lower Body + Core', dateLabel: 'Mon, Dec 1', durationSec: 52 * 60,
+      exercises: [
+        { name: 'Leg Press', sets: [
+          { actualWeight: 800, actualReps: 8, done: true },
+          { actualWeight: 875, actualReps: 6, done: true },
+          { actualWeight: null, actualReps: null, done: false },
+        ] },
+        { name: 'Barbell Bench Press', sets: [{ actualWeight: 225, actualReps: 8, done: true }] },
+        { name: 'Pull-Up', sets: [{ actualWeight: null, actualReps: 12, done: true }] },
+      ],
+    }, prs);
+    check('share: text opens with title + date', prText.startsWith('💪 Lower Body + Core — Mon, Dec 1'), prText.split('\n')[0]);
+    check('share: a beaten PR headlines the text', prText.includes('🏆 New PR: Leg Press 875 lb × 6'), prText);
+    check('share: matching the listed PR exactly is not a new PR', !prText.includes('New PR: Barbell Bench Press'), prText);
+    check('share: exercise lines carry sets done + top set',
+      prText.includes('Leg Press — 2 sets · top set 875 lb × 6') && prText.includes('Pull-Up — 1 set · best set 12 reps'), prText);
+    check('share: volume + duration + sign-off',
+      prText.includes('Total volume 13,450 lb · 52 min') && prText.trimEnd().endsWith('— via my workout app'), prText);
+
+    const plainText = buildShareText({
+      title: 'Push', dateLabel: 'Tue, Dec 2', durationSec: 0,
+      exercises: [{ name: 'Leg Press', sets: [{ actualWeight: 800, actualReps: 8, done: true }] }],
+    }, prs);
+    check('share: no PR set -> no PR line, no duration invented',
+      !plainText.includes('New PR') && plainText.includes('Total volume 6,400 lb') && !plainText.includes('min'), plainText);
+  } finally { proc.kill(); }
+}
+
 console.log(failures ? `\n${failures} FAILURE(S)` : '\nALL GREEN');
 process.exit(failures ? 1 : 0);
