@@ -88,7 +88,7 @@ function loadStore(owner) {
   const s = Object.assign(emptyStore(), raw && typeof raw === 'object' ? raw : {});
   storeOwners.set(s, owner);
   seedGravlSettings(s);
-  seedBeltSquat(s);
+  seedBeltDeadliftFix(s);
   return s;
 }
 function saveStore(s) {
@@ -184,46 +184,68 @@ function seedGravlSettings(s) {
   try { saveStore(s); } catch { /* owner not wired yet (boot seed paths) — the in-memory copy still applies */ }
 }
 
-/* ---------- one-time seed: Belt Squat joins Jordan's rotation --------
- * Jordan created a new exercise — the belt squat on the belt squat
- * machine — and asked for it in his routine (2026-12-01, with a form
- * video: belt + chain on the platform, deep squat, holding the support
- * handles). His program is the Gravl-imported rotation, so this seed
- * appends Belt Squat to its Lower Body day: in the program structure
- * (every future week is cloned from it, so it recurs) and in the
- * currently planned Lower Body session (so it is there at his next
- * leg day). It is an addition only — no exercise is replaced, and
- * history, PRs, and exercise history are never touched.
- * Guarded to the Gravl-imported program (profile source 'gravl-csv',
- * program source 'import') so it can never fire for another account
- * or for a regenerated program, marked on the program record so it
- * runs exactly once, and a no-op if Belt Squat is already there. */
-const BELT_SQUAT = {
-  name: 'Belt Squat', muscle: 'Quads', sets: 4, reps: '8-12',
-  targetWeight: '180 lb', restSeconds: 120,
-  notes: 'Belt squat machine, total load — a starting weight the coach will progress. Belt low on the hips, chest tall, sit between your heels, drive through mid-foot.',
+/* ---------- one-time correction: Belt Squat DEADLIFT, not squat -----
+ * Jordan's new exercise (2026-12-01, form video) is the belt squat
+ * DEADLIFT — a hip hinge on the belt squat machine — not the belt
+ * squat (squat). The first seed that day appended a "Belt Squat" squat
+ * entry to his Lower Body day; this correction removes that entry
+ * everywhere it landed (program structure + planned sessions) and puts
+ * the hinge in its place. His rotation already carried the movement
+ * from Gravl ("Belt squat deadlift", verbatim), so that entry is
+ * normalized to the hinge prescription below — title-cased name,
+ * muscle 'Hamstrings' (the app's deadlift tag) — instead of adding a
+ * second one. Same Gravl-import guard as every seed (profile source
+ * 'gravl-csv', program source 'import'), marked on the program record
+ * (beltDeadliftFixV2) so it runs exactly once; the squat seed is gone,
+ * so the wrong movement can never be re-added. History, PRs, and
+ * exercise history are never touched — completed sessions keep the
+ * verbatim Gravl name. */
+const BELT_DEADLIFT = {
+  name: 'Belt Squat Deadlift', muscle: 'Hamstrings', sets: 4, reps: '6-10',
+  targetWeight: '225 lb', restSeconds: 150,
+  notes: 'Hinge at the hips, belt low on the pelvis, push the floor away, lock out with the glutes — load rides the hips, not the spine.',
 };
-function seedBeltSquat(s) {
+const isBeltDeadlift = (e) => !!e && typeof e.name === 'string' && e.name.trim().toLowerCase() === 'belt squat deadlift';
+function seedBeltDeadliftFix(s) {
   const p = s.profile;
   if (!p || p.source !== 'gravl-csv') return;
   const prog = activeProgram(s);
-  if (!prog || prog.source !== 'import' || prog.beltSquatSeeded) return;
+  if (!prog || prog.source !== 'import' || prog.beltDeadliftFixV2) return;
   const days = safeParse(prog.structureJson, []);
   const day = days.find(d => d && /lower|leg/i.test(d.title || ''))
     || days.find(d => d && Array.isArray(d.exercises) && d.exercises.some(e => e && e.name === 'Leg Extension'));
   if (!day || !Array.isArray(day.exercises)) return;
-  if (!day.exercises.some(e => e && e.name === BELT_SQUAT.name)) {
-    day.exercises.push({ ...BELT_SQUAT });
-    prog.structureJson = JSON.stringify(days);
+  // 1. The wrong movement goes: drop the seeded "Belt Squat" (squat).
+  day.exercises = day.exercises.filter(e => !e || e.name !== 'Belt Squat');
+  // 2. Exactly one Belt Squat Deadlift, carrying the hinge prescription.
+  const first = day.exercises.find(isBeltDeadlift);
+  if (first) {
+    day.exercises = day.exercises.filter(e => e === first || !isBeltDeadlift(e));
+    Object.assign(first, { ...BELT_DEADLIFT });
+  } else {
+    day.exercises.push({ ...BELT_DEADLIFT });
   }
+  prog.structureJson = JSON.stringify(days);
+  // 3. Same correction in this program's planned sessions: the squat
+  // entry out everywhere; the Lower day's session gets the hinge in
+  // logged form (fresh undone sets at the new prescription).
   for (const w of s.workouts) {
     if (w.programId !== prog.id || w.status !== 'planned') continue;
-    if (w.dayLabel !== day.label || w.title !== day.title) continue;
-    const exs = safeParse(w.exercisesJson, []);
-    if (exs.some(e => e && e.name === BELT_SQUAT.name)) continue;
-    w.exercisesJson = JSON.stringify([...exs, ...toLogged([{ ...BELT_SQUAT }])]);
+    let exs = safeParse(w.exercisesJson, []);
+    exs = exs.filter(e => !e || e.name !== 'Belt Squat');
+    if (w.dayLabel === day.label || w.title === day.title) {
+      const logged = toLogged([{ ...BELT_DEADLIFT }])[0];
+      const idx = exs.findIndex(isBeltDeadlift);
+      if (idx >= 0) {
+        exs = exs.filter((e, i) => i === idx || !isBeltDeadlift(e));
+        exs[idx] = { ...exs[idx], ...logged };
+      } else {
+        exs.push(logged);
+      }
+    }
+    w.exercisesJson = JSON.stringify(exs);
   }
-  prog.beltSquatSeeded = true;
+  prog.beltDeadliftFixV2 = true;
   try { saveStore(s); } catch { /* owner not wired yet (boot seed paths) — the in-memory copy still applies */ }
 }
 
