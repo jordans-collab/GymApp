@@ -80,12 +80,71 @@ function setsDone(w) {
   return { done, total };
 }
 
+/* ---------- share a finished workout ---------- */
+// Pure text builder (no DOM): the summary Jordan sends by text or
+// posts online. info = { title, dateLabel, exercises, durationSec }
+// with exercises in logged shape; prs = bootstrap's PR list
+// ({ exercise, weight, reps }). A set counts as a new PR when the
+// session's top set beats the listed PR (or none is listed yet).
+function buildShareText(info, prs) {
+  const lines = [`💪 ${info.title}${info.dateLabel ? ` — ${info.dateLabel}` : ''}`];
+  const prLines = [];
+  const exLines = [];
+  let volume = 0;
+  for (const ex of info.exercises || []) {
+    const done = (ex.sets || []).filter(s => s.done);
+    if (!done.length) continue;
+    let top = null;
+    for (const s of done) {
+      const w = s.actualWeight ?? 0;
+      const r = s.actualReps ?? 0;
+      volume += w * r;
+      if (!top || w > top.w || (w === top.w && r > top.r)) top = { w, r };
+    }
+    exLines.push(`${ex.name} — ${done.length} set${done.length === 1 ? '' : 's'} · ${top.w > 0 ? `top set ${top.w} lb × ${top.r}` : `best set ${top.r} reps`}`);
+    const pr = (prs || []).find(p => p.exercise === ex.name);
+    if (top.w > 0 && (!pr || top.w > pr.weight || (top.w === pr.weight && top.r > (pr.reps ?? 0)))) {
+      prLines.push(`🏆 New PR: ${ex.name} ${top.w} lb × ${top.r}`);
+    }
+  }
+  lines.push(...prLines);
+  if (prLines.length) lines.push('');
+  lines.push(...exLines);
+  const bits = [];
+  if (volume > 0) bits.push(`Total volume ${Math.round(volume).toLocaleString('en-US')} lb`);
+  if (info.durationSec > 0) {
+    const mins = Math.round(info.durationSec / 60);
+    bits.push(mins >= 60 ? `${Math.floor(mins / 60)} h ${mins % 60} min` : `${mins} min`);
+  }
+  if (bits.length) { lines.push(''); lines.push(bits.join(' · ')); }
+  lines.push('— via my workout app');
+  return lines.join('\n');
+}
+
+async function copyTextToClipboard(t) {
+  try { await navigator.clipboard.writeText(t); return true; } catch { /* older browser path below */ }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = t;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.append(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return !!ok;
+  } catch { return false; }
+}
+
 /* ---------- global state ---------- */
 const state = {
   data: null,           // bootstrap
   tab: 'today',
   selectedId: null,
   adaptFlash: null,
+  shareInfo: null,      // snapshot of the just-finished workout, for the Share button on the completion flash
+  shareFallback: false, // share sheet unavailable -> show copy / text-it options instead
+  shareCopied: false,
   editProfile: false,
   steer: '',
   confirmReset: false,
@@ -382,9 +441,15 @@ function sessionView(workout, onFinished) {
           try {
             if (saveTimer) clearTimeout(saveTimer);
             await api.updateWorkout(workout.id, JSON.stringify(exs));
-            const d = await api.completeWorkout(workout.id, Math.round((Date.now() - startedAt) / 1000));
+            const durSec = Math.round((Date.now() - startedAt) / 1000);
+            const d = await api.completeWorkout(workout.id, durSec);
             state.data = await api.bootstrap();
-            onFinished(d.adaptation);
+            onFinished(d.adaptation, {
+              title: workout.title,
+              dateLabel: fmtDate(workout.scheduledFor),
+              exercises: exs,
+              durationSec: durSec,
+            });
           } catch (err) {
             fin.disabled = false;
             fin.textContent = `Finish workout · ${done}/${total} sets`;
@@ -707,29 +772,70 @@ function todayTab(data) {
       h('div', { class: 'stat' }, h('b', { class: 'tnum' }, doneThisWeek.length), h('span', {}, 'This week')),
       h('div', { class: 'stat' }, h('b', { class: 'tnum' }, weekVolume >= 1000 ? `${(weekVolume / 1000).toFixed(1)}k` : weekVolume), h('span', {}, 'Lb lifted')))));
 
-  if (state.adaptFlash) {
+  if (state.adaptFlash || state.shareInfo) {
     const af = state.adaptFlash;
     let changes = [];
-    try { changes = JSON.parse(af.changesJson); } catch { /* ignore */ }
-    const flash = h('div', { class: 'flash', role: 'status' },
+    if (af) { try { changes = JSON.parse(af.changesJson); } catch { /* ignore */ } }
+    const kids = [
       h('div', { class: 'row-between' },
-        h('h3', {}, "Workout done — AI adapted what's next"),
+        h('h3', {}, af ? "Workout done — AI adapted what's next" : 'Workout done'),
         h('button', {
-          type: 'button', 'aria-label': 'Dismiss adaptation summary',
+          type: 'button', 'aria-label': 'Dismiss workout summary',
           style: 'background:none;border:none;font-weight:700;padding:0 8px;font-size:16px',
-          onclick: () => { state.adaptFlash = null; render(); },
+          onclick: () => { state.adaptFlash = null; state.shareInfo = null; state.shareFallback = false; state.shareCopied = false; render(); },
         }, '✕')),
-      h('p', { style: 'margin-top:8px;font-size:15px;font-weight:500' }, af.explanation),
-      changes.length ? h('ul', {}, changes.map(c => h('li', { html: `<strong>${esc(c.exercise)}:</strong> ${esc(c.change)} — ${esc(c.reason)}` }))) : null,
-      h('p', { style: 'margin-top:8px;font-size:14px;font-weight:700' }, `Next up: ${af.nextTitle}`));
-    frag.append(flash);
+    ];
+    if (af) {
+      kids.push(
+        h('p', { style: 'margin-top:8px;font-size:15px;font-weight:500' }, af.explanation),
+        changes.length ? h('ul', {}, changes.map(c => h('li', { html: `<strong>${esc(c.exercise)}:</strong> ${esc(c.change)} — ${esc(c.reason)}` }))) : null,
+        h('p', { style: 'margin-top:8px;font-size:14px;font-weight:700' }, `Next up: ${af.nextTitle}`));
+    }
+    if (state.shareInfo) {
+      const shareText = buildShareText(state.shareInfo, data.prs || []);
+      kids.push(h('button', {
+        type: 'button', class: 'btn-mid', style: 'margin-top:12px;background:var(--accent-ink);color:var(--accent-bright)',
+        onclick: async () => {
+          if (navigator.share) {
+            try {
+              await navigator.share({ title: `${state.shareInfo.title} — workout`, text: shareText });
+            } catch (e) {
+              // A cancelled share sheet is not an error: no message, no
+              // state change. Anything else earns the fallback options.
+              if (!e || e.name !== 'AbortError') { state.shareFallback = true; render(); }
+            }
+          } else {
+            state.shareFallback = true;
+            render();
+          }
+        },
+      }, 'Share this workout'));
+      if (state.shareFallback) {
+        kids.push(h('div', { style: 'margin-top:10px;display:flex;flex-direction:column;gap:8px' },
+          h('div', { class: 'row' },
+            h('button', {
+              type: 'button', class: 'btn-soft',
+              onclick: async () => { if (await copyTextToClipboard(shareText)) { state.shareCopied = true; render(); } },
+            }, state.shareCopied ? 'Copied ✓' : 'Copy summary'),
+            h('a', { class: 'btn-soft', href: `sms:?&body=${encodeURIComponent(shareText)}`, style: 'text-decoration:none' }, 'Text it')),
+          state.shareCopied ? h('p', { class: 'dim', style: 'font-size:14px' }, 'Copied — paste it anywhere') : null));
+      }
+    }
+    frag.append(h('div', { class: 'flash', role: 'status' }, ...kids));
   }
 
   if (showing) {
     const box = h('div', { style: 'margin-top:20px' },
       h('h2', { class: 'h-workout' }, showing.title),
       h('p', { class: 'dim', style: 'font-weight:500' }, `${showing.focus} · ${showing.dayLabel} · ${parseEx(showing.exercisesJson).length} exercises`));
-    box.append(sessionView(showing, (a) => { state.adaptFlash = a; state.selectedId = null; render(); }));
+    box.append(sessionView(showing, (a, share) => {
+      state.adaptFlash = a;
+      state.shareInfo = share || null;
+      state.shareFallback = false;
+      state.shareCopied = false;
+      state.selectedId = null;
+      render();
+    }));
     frag.append(box);
   } else {
     frag.append(h('div', { class: 'card', style: 'margin-top:24px' },
