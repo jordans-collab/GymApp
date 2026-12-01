@@ -222,6 +222,11 @@ textarea.input { resize: vertical; }
 .login-go:disabled { opacity: 0.55; }
 .login-err { color: var(--hot); font-size: 14px; font-weight: 700; margin-top: 10px; min-height: 18px; }
 
+.toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 0; border-top: 1px solid var(--border); }
+.toggle-row .t { font-weight: 600; margin: 0; }
+.toggle-row .d { font-size: 14px; color: var(--dim); margin: 2px 0 0; }
+.toggle-row .chip { flex-shrink: 0; min-width: 4rem; }
+
 .profile-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 16px; font-size: 14px; }
 .profile-grid .cell { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 12px; }
 .profile-grid .k { color: var(--dim); font-weight: 600; text-transform: uppercase; font-size: 12px; }

@@ -34,6 +34,21 @@ app is ready. Sessions last 30 days.
   the next workout arrive with an **Apply** button.
 - **History** — completed sessions with volume and top sets, personal
   records (when imported), and the adaptation log.
+- **Settings** — the account's username and live AI brain (read-only),
+  plus every training answer in editable form: split, goal, experience,
+  variety, workouts/week, duration, equipment, set counts, rep ranges,
+  rep style, deload cadence, focused/excluded muscles, injuries, and
+  the warmup / stretching / supersets / dropsets / warmup-sets /
+  rest-timer toggles. `POST /api/profile` saves them (signed-in account
+  only); when a generation-shaping answer changed, the planned week is
+  rebuilt through the same generate + install path as onboarding —
+  completed history, PRs, and exercise history are never touched.
+  Every setting is real: all of them are fed to program generation
+  (model prompt and fallback generator alike) and to the coach's
+  context on every message. The Gravl-imported profile is seeded once
+  with Jordan's actual Gravl workout settings (split Push/Pull/Legs,
+  45 min, sets 3/4/5, reps 8-12 + 12-15, supersets on) since the CSV
+  could only estimate them.
 
 ## The AI engine — what's live, what's pending
 

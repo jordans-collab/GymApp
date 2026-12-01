@@ -87,6 +87,7 @@ function loadStore(owner) {
   const raw = owner === POOL ? all.pool : all.accounts[owner];
   const s = Object.assign(emptyStore(), raw && typeof raw === 'object' ? raw : {});
   storeOwners.set(s, owner);
+  seedGravlSettings(s);
   return s;
 }
 function saveStore(s) {
@@ -104,6 +105,83 @@ function deleteAccountStore(owner) {
 loadAllStores(); // trigger legacy migration at boot
 if (!fs.existsSync(USERS_FILE)) writeJson(USERS_FILE, { users: {}, meta: { gravlClaimedBy: null } });
 if (!fs.existsSync(SESSIONS_FILE)) writeJson(SESSIONS_FILE, {});
+
+/* ---------- training settings (the Settings screen) --------------------
+ * Beyond the onboarding basics, the profile carries the athlete's
+ * training settings (Gravl-style): split, variety, set/rep schemes,
+ * focused/excluded muscles, structure toggles, rest-timer preference.
+ * Every one of them is fed to program generation (ai.js) and to the
+ * coach's context — there are no decorative settings. effectiveProfile
+ * merges a stored profile with the defaults so older profiles (and the
+ * machine-derived Gravl one) always present the full field set. */
+const SPLIT_OPTIONS = ['Auto', 'Push, Pull, Legs', 'Upper, Lower', 'Full Body', 'Body Part Split'];
+const VARIETY_OPTIONS = ['Consistent', 'Balanced', 'Varied'];
+const REP_STYLE_OPTIONS = ['Standard', 'To failure', 'Tempo'];
+const DELOAD_OPTIONS = ['None', 'Every 4 weeks', 'Every 6 weeks', 'Every 8 weeks'];
+const MUSCLE_OPTIONS = ['Chest', 'Back', 'Shoulders', 'Biceps', 'Triceps', 'Quads', 'Hamstrings', 'Glutes', 'Calves', 'Core'];
+
+function cleanSetsOptions(v) {
+  if (!Array.isArray(v)) return null;
+  const out = [...new Set(v.filter(n => Number.isInteger(n) && n >= 1 && n <= 8))];
+  return out.length <= 5 ? out : null;
+}
+function cleanRepRanges(v) {
+  if (!Array.isArray(v)) return null;
+  const out = [...new Set(v
+    .filter(s => typeof s === 'string')
+    .map(s => s.replace(/\s+/g, ''))
+    .filter(s => /^\d{1,3}-\d{1,3}$/.test(s) || /^\d{1,3}$/.test(s)))];
+  return out.length <= 5 && out.length === v.length ? out : null;
+}
+function cleanMuscles(v) {
+  if (!Array.isArray(v)) return null;
+  const out = [...new Set(v.filter(m => MUSCLE_OPTIONS.includes(m)))];
+  return out.length === v.length ? out : null;
+}
+
+function effectiveProfile(p) {
+  if (!p) return null;
+  return {
+    goal: p.goal || '', experience: p.experience || '',
+    daysPerWeek: Number.isInteger(p.daysPerWeek) ? p.daysPerWeek : 3,
+    equipment: Array.isArray(p.equipment) ? p.equipment : [],
+    limitations: p.limitations || '',
+    sessionMinutes: Number.isInteger(p.sessionMinutes) ? p.sessionMinutes : 60,
+    split: SPLIT_OPTIONS.includes(p.split) ? p.split : 'Auto',
+    variety: VARIETY_OPTIONS.includes(p.variety) ? p.variety : 'Consistent',
+    setsOptions: cleanSetsOptions(p.setsOptions) || [],
+    repRanges: cleanRepRanges(p.repRanges) || [],
+    repStyle: REP_STYLE_OPTIONS.includes(p.repStyle) ? p.repStyle : 'Standard',
+    deload: DELOAD_OPTIONS.includes(p.deload) ? p.deload : 'None',
+    focusedMuscles: cleanMuscles(p.focusedMuscles) || [],
+    excludedMuscles: cleanMuscles(p.excludedMuscles) || [],
+    warmup: !!p.warmup, stretching: !!p.stretching, supersets: !!p.supersets,
+    dropsets: !!p.dropsets, warmupSets: !!p.warmupSets,
+    restTimer: p.restTimer !== false,
+    source: p.source || 'onboarding',
+  };
+}
+
+/* Jordan's Gravl "Workout Settings" (from his Gravl screenshots,
+ * 2026-12-01) are his real answers; the CSV-derived profile only
+ * estimated them. Seed them once onto the imported profile — new
+ * fields only, plus his stated experience/duration — and mark it so
+ * it never runs twice. Focused/excluded muscle NAMES weren't visible
+ * in the screenshots, so those stay for him to pick in Settings. */
+const GRAVL_SETTINGS_SEED = {
+  split: 'Push, Pull, Legs', variety: 'Consistent', sessionMinutes: 45,
+  setsOptions: [3, 4, 5], repRanges: ['8-12', '12-15'], deload: 'None',
+  warmup: false, stretching: false, supersets: true, dropsets: false,
+  warmupSets: false, restTimer: true, focusedMuscles: [], excludedMuscles: [],
+};
+function seedGravlSettings(s) {
+  const p = s.profile;
+  if (!p || p.source !== 'gravl-csv' || p.settingsV2) return;
+  Object.assign(p, GRAVL_SETTINGS_SEED);
+  if (!p.experience) p.experience = 'Advanced — 3+ years';
+  p.settingsV2 = true;
+  try { saveStore(s); } catch { /* owner not wired yet (boot seed paths) — the in-memory copy still applies */ }
+}
 
 function activeProgram(store) {
   const act = store.programs.filter(p => p.isActive);
@@ -209,13 +287,7 @@ function workoutOut(w) {
 function bootstrap(store) {
   const prof = store.profile;
   return {
-    profile: prof
-      ? {
-          goal: prof.goal, experience: prof.experience, daysPerWeek: prof.daysPerWeek,
-          equipment: prof.equipment || [], limitations: prof.limitations,
-          sessionMinutes: prof.sessionMinutes, source: prof.source || 'onboarding',
-        }
-      : null,
+    profile: prof ? effectiveProfile(prof) : null,
     program: programOut(activeProgram(store)),
     workouts: store.workouts.slice().sort((a, b) => a.id - b.id).map(workoutOut),
     adjustments: store.adjustments.slice().sort((a, b) => b.id - a.id).slice(0, 20)
@@ -453,7 +525,9 @@ app.post('/api/auth/delete-account', requireAuth, (req, res) => {
 
 /* ---------- app routes (the Space's actions, 1:1) ----------------------- */
 app.get('/api/bootstrap', requireAuth, (req, res) => {
-  res.json(bootstrap(loadStore(req.userKey)));
+  const data = bootstrap(loadStore(req.userKey));
+  data.username = req.userName;
+  res.json(data);
 });
 
 function validOnboarding(b) {
@@ -514,7 +588,7 @@ app.post('/api/regenerate', requireAuth, async (req, res) => {
   const history = recent.map(w => `${w.title} — ${perfSummary(w)}`).join('\n\n') || 'No completed workouts yet.';
   let gen;
   try {
-    gen = await ai.generateProgram(store0.profile, { regenerate: true, steer, historyText: history });
+    gen = await ai.generateProgram(effectiveProfile(store0.profile), { regenerate: true, steer, historyText: history });
   } catch (e) {
     return res.status(502).json({ error: `program generation failed: ${e.message}` });
   }
@@ -522,6 +596,83 @@ app.post('/api/regenerate', requireAuth, async (req, res) => {
   const prog = await installProgram(store, gen.program, gen.source);
   saveStore(store);
   res.json({ ok: true, programName: prog.name });
+});
+
+/* ---------- settings: update the profile, rebuild the planned week ----
+ * The Settings screen's save. The basics are validated exactly like
+ * onboarding; the training settings are validated against their option
+ * sets. When anything that shapes generation changed, the planned week
+ * is rebuilt through the same generate + install path onboarding uses —
+ * completed history, PRs, and exercise history are never touched. When
+ * only non-generation fields changed (e.g. the rest-timer preference),
+ * the profile saves alone and the coach still sees the new values on
+ * its next message (it reads the profile fresh every turn). */
+function parseSettings(b, current) {
+  if (!validOnboarding(b)) return null;
+  const pick = (val, options, cur) => (val === undefined ? cur : (options.includes(val) ? val : undefined));
+  const split = pick(b.split, SPLIT_OPTIONS, current.split);
+  const variety = pick(b.variety, VARIETY_OPTIONS, current.variety);
+  const repStyle = pick(b.repStyle, REP_STYLE_OPTIONS, current.repStyle);
+  const deload = pick(b.deload, DELOAD_OPTIONS, current.deload);
+  if (split === undefined || variety === undefined || repStyle === undefined || deload === undefined) return null;
+  const setsOptions = b.setsOptions === undefined ? current.setsOptions : cleanSetsOptions(b.setsOptions);
+  const repRanges = b.repRanges === undefined ? current.repRanges : cleanRepRanges(b.repRanges);
+  const focusedRaw = b.focusedMuscles === undefined ? current.focusedMuscles : cleanMuscles(b.focusedMuscles);
+  const excludedRaw = b.excludedMuscles === undefined ? current.excludedMuscles : cleanMuscles(b.excludedMuscles);
+  if (setsOptions === null || repRanges === null || focusedRaw === null || excludedRaw === null) return null;
+  const bool = (val, cur) => (val === undefined ? cur : !!val);
+  return {
+    goal: b.goal, experience: b.experience, daysPerWeek: b.daysPerWeek,
+    equipment: b.equipment, limitations: b.limitations, sessionMinutes: b.sessionMinutes,
+    split, variety, repStyle, deload, setsOptions, repRanges,
+    // Excluded wins any overlap — a muscle can't be both.
+    focusedMuscles: focusedRaw.filter(m => !excludedRaw.includes(m)),
+    excludedMuscles: excludedRaw,
+    warmup: bool(b.warmup, current.warmup), stretching: bool(b.stretching, current.stretching),
+    supersets: bool(b.supersets, current.supersets), dropsets: bool(b.dropsets, current.dropsets),
+    warmupSets: bool(b.warmupSets, current.warmupSets), restTimer: bool(b.restTimer, current.restTimer),
+  };
+}
+
+function generationSignature(p) {
+  return JSON.stringify([
+    p.goal, p.experience, p.daysPerWeek, [...p.equipment].sort(), p.limitations, p.sessionMinutes,
+    p.split, p.variety, p.setsOptions, p.repRanges, p.repStyle, p.deload,
+    p.focusedMuscles, p.excludedMuscles, p.warmup, p.stretching, p.supersets, p.dropsets, p.warmupSets,
+  ]);
+}
+
+app.post('/api/profile', requireAuth, async (req, res) => {
+  const store0 = loadStore(req.userKey);
+  if (!store0.profile) return res.status(400).json({ error: 'Complete onboarding first.' });
+  const parsed = parseSettings(req.body || {}, effectiveProfile(store0.profile));
+  if (!parsed) return res.status(400).json({ error: 'settings are incomplete or out of range' });
+  const regen = generationSignature(effectiveProfile(store0.profile)) !== generationSignature(parsed);
+  let gen = null;
+  if (regen) {
+    const recent = store0.workouts.filter(w => w.status === 'completed').slice(-4).reverse();
+    const history = recent.map(w => `${w.title} — ${perfSummary(w)}`).join('\n\n') || 'No completed workouts yet.';
+    try {
+      gen = await ai.generateProgram(parsed, { regenerate: true, steer: '', historyText: history });
+    } catch (e) {
+      return res.status(502).json({ error: `program generation failed: ${e.message}` });
+    }
+  }
+  const store = loadStore(req.userKey);
+  const now = new Date().toISOString();
+  store.profile = {
+    ...parsed,
+    source: store.profile.source,
+    createdAt: store.profile.createdAt || now, updatedAt: now,
+    settingsV2: true,
+  };
+  let programName = null;
+  if (gen) {
+    const prog = await installProgram(store, gen.program, gen.source);
+    programName = prog.name;
+  }
+  saveStore(store);
+  res.json({ ok: true, regenerated: !!gen, programName });
 });
 
 function findWorkout(store, id) { return store.workouts.find(w => w.id === Number(id)) || null; }
@@ -582,7 +733,7 @@ app.post('/api/workouts/:id/complete', requireAuth, async (req, res) => {
   let adapted;
   try {
     adapted = await ai.adaptNextSession({
-      profile: store.profile,
+      profile: effectiveProfile(store.profile),
       completedWorkout: { title: workout.title, focus: workout.focus, perfByExercise: perfByExercise(workout) },
       perfText: perfSummary(workout),
       nextWorkout: { title: next.title, focus: next.focus },
@@ -643,7 +794,7 @@ app.post('/api/coach/send', requireAuth, async (req, res) => {
     createdAt: new Date().toISOString(),
   });
 
-  const prof = store.profile;
+  const prof = effectiveProfile(store.profile);
   const prog = activeProgram(store);
   const active = store.workouts.find(w => w.status === 'active');
   const planned = store.workouts.filter(w => w.status === 'planned').sort((a, b) => a.id - b.id)[0];
@@ -700,13 +851,15 @@ app.post('/api/substitutions', requireAuth, async (req, res) => {
   }
   const store = loadStore(req.userKey);
   try {
+    const eff = effectiveProfile(store.profile);
     const result = await ai.substitutions({
       exerciseName: b.exerciseName,
       muscle: typeof b.muscle === 'string' ? b.muscle : '',
       reason: b.reason,
-      equipment: store.profile ? store.profile.equipment : [],
-      limitations: store.profile ? store.profile.limitations : '',
-      experience: store.profile ? store.profile.experience : 'intermediate',
+      equipment: eff ? eff.equipment : [],
+      limitations: eff ? eff.limitations : '',
+      excludedMuscles: eff ? eff.excludedMuscles : [],
+      experience: eff ? eff.experience : 'intermediate',
     });
     res.json({ alternatives: result.alternatives, source: result.source });
   } catch (e) {

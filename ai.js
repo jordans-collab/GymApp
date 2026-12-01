@@ -209,10 +209,20 @@ function avoidByLimitation(ex, limitations) {
   return false;
 }
 
-function pickExercises(muscles, equipment, limitations, count) {
+function pickExercises(muscles, equipment, limitations, count, opts = {}) {
+  const excluded = opts.excluded || [];
+  const rotate = opts.rotate || 0;
   const out = [];
   for (const m of muscles) {
-    const candidates = LIBRARY.filter(e => e.muscle === m && equipmentOk(e, equipment) && !avoidByLimitation(e, limitations));
+    if (excluded.includes(m)) continue;
+    let candidates = LIBRARY.filter(e => e.muscle === m && !excluded.includes(e.muscle) && equipmentOk(e, equipment) && !avoidByLimitation(e, limitations));
+    // Variety: rotate where the pick starts inside each muscle group, so
+    // a "Varied" athlete sees different exercises across days instead of
+    // always the first ones in the library. "Consistent" never rotates.
+    if (rotate && candidates.length > 1) {
+      const k = rotate % candidates.length;
+      candidates = [...candidates.slice(k), ...candidates.slice(0, k)];
+    }
     for (const c of candidates) {
       if (out.length >= count) break;
       if (!out.some(e => e.name === c.name)) out.push(c);
@@ -222,11 +232,17 @@ function pickExercises(muscles, equipment, limitations, count) {
   return out;
 }
 
-function toPlanned(ex, goal) {
+function toPlanned(ex, goal, scheme = {}) {
   let sets = ex.sets;
   let reps = ex.reps;
   if (goal === 'Get stronger') { sets = Math.min(5, sets + 1); }
   if (goal === 'Lose fat') { reps = ex.reps.includes('s') ? ex.reps : '12-15'; }
+  // The athlete's own set/rep scheme (Settings) wins over goal tweaks.
+  if (scheme.sets != null) sets = scheme.sets;
+  if (scheme.reps) reps = scheme.reps;
+  let notes = ex.cue;
+  if (scheme.repStyle === 'To failure') notes += ' Take the final set to technical failure.';
+  if (scheme.repStyle === 'Tempo') notes += ' Slow 3-second lowering on every rep.';
   return {
     name: ex.name,
     muscle: ex.muscle,
@@ -234,7 +250,7 @@ function toPlanned(ex, goal) {
     reps,
     targetWeight: 'RPE 7 — leaves about 3 reps in reserve',
     restSeconds: ex.restSeconds,
-    notes: ex.cue,
+    notes,
   };
 }
 
@@ -273,22 +289,117 @@ const SPLITS = {
   ],
 };
 
+/* Day templates for the athlete-chosen splits (Settings). 'Auto' keeps
+ * the classic SPLITS table above; every other choice shapes the actual
+ * rotation the fallback generator builds. */
+const DAY_POOLS = {
+  push: { title: 'Push', focus: 'Chest · Shoulders · Triceps', muscles: ['Chest', 'Shoulders', 'Triceps', 'Chest'] },
+  pull: { title: 'Pull', focus: 'Back · Biceps', muscles: ['Back', 'Back', 'Biceps', 'Core'] },
+  legs: { title: 'Legs', focus: 'Quads · Hamstrings · Glutes', muscles: ['Quads', 'Hamstrings', 'Glutes', 'Calves'] },
+  upperA: { title: 'Upper A', focus: 'Chest · Back · Arms', muscles: ['Chest', 'Back', 'Shoulders', 'Biceps'] },
+  upperB: { title: 'Upper B', focus: 'Shoulders · Back · Arms', muscles: ['Shoulders', 'Back', 'Chest', 'Triceps'] },
+  lowerA: { title: 'Lower A', focus: 'Quads · Calves', muscles: ['Quads', 'Hamstrings', 'Calves', 'Core'] },
+  lowerB: { title: 'Lower B', focus: 'Glutes · Hamstrings', muscles: ['Glutes', 'Quads', 'Hamstrings', 'Core'] },
+  fullA: { title: 'Full Body A', focus: 'Squat · Press · Row', muscles: ['Quads', 'Chest', 'Back', 'Core'] },
+  fullB: { title: 'Full Body B', focus: 'Hinge · Press · Pull', muscles: ['Hamstrings', 'Shoulders', 'Back', 'Biceps'] },
+  fullC: { title: 'Full Body C', focus: 'Hinge · Press · Arms', muscles: ['Glutes', 'Chest', 'Triceps', 'Core'] },
+  chest: { title: 'Chest & Triceps', focus: 'Chest · Triceps', muscles: ['Chest', 'Chest', 'Triceps', 'Triceps'] },
+  back: { title: 'Back & Biceps', focus: 'Back · Biceps', muscles: ['Back', 'Back', 'Biceps', 'Biceps'] },
+  shoulders: { title: 'Shoulders & Core', focus: 'Shoulders · Core', muscles: ['Shoulders', 'Shoulders', 'Core', 'Triceps'] },
+  arms: { title: 'Arms', focus: 'Biceps · Triceps', muscles: ['Biceps', 'Triceps', 'Biceps', 'Triceps'] },
+};
+
+function splitDays(split, n) {
+  const seq = (keys) => keys.slice(0, n).map((k, i) => ({ ...DAY_POOLS[k], label: `Day ${i + 1}` }));
+  switch (split) {
+    case 'Push, Pull, Legs': {
+      if (n <= 2) {
+        return [
+          { label: 'Day 1', title: 'Push & Legs', focus: 'Chest · Shoulders · Quads', muscles: ['Chest', 'Shoulders', 'Triceps', 'Quads'] },
+          { label: 'Day 2', title: 'Pull & Legs', focus: 'Back · Biceps · Posterior', muscles: ['Back', 'Biceps', 'Hamstrings', 'Glutes'] },
+        ];
+      }
+      if (n === 3) return seq(['push', 'pull', 'legs']);
+      if (n === 4) return seq(['push', 'pull', 'legs', 'upperA']);
+      if (n === 5) return seq(['push', 'pull', 'legs', 'upperA', 'lowerA']);
+      return seq(['push', 'pull', 'legs', 'push', 'pull', 'legs'])
+        .map((d, i) => ({ ...d, title: `${d.title} ${i < 3 ? 'A' : 'B'}` }));
+    }
+    case 'Upper, Lower':
+      return seq(['upperA', 'lowerA', 'upperB', 'lowerB', 'upperA', 'lowerB']);
+    case 'Full Body':
+      return seq(['fullA', 'fullB', 'fullC', 'fullA', 'fullB', 'fullC']);
+    case 'Body Part Split':
+      return seq(['chest', 'back', 'legs', 'shoulders', 'arms', 'fullA']);
+    default:
+      return (SPLITS[n] || SPLITS[3]).map(d => ({ ...d }));
+  }
+}
+
+const WARMUP_ENTRY = {
+  name: 'Warm-Up — Bike & Mobility Flow', muscle: 'Warm-up', sets: 1, reps: '5 min',
+  targetWeight: 'Easy effort', restSeconds: 0,
+  notes: 'Five easy minutes on a bike or rower, then leg swings, arm circles, and bodyweight squats. Get warm, not tired.',
+};
+const STRETCH_ENTRY = {
+  name: 'Cool-Down — Full-Body Stretch', muscle: 'Cool-down', sets: 1, reps: '5 min',
+  targetWeight: 'Easy effort', restSeconds: 0,
+  notes: 'Hold each stretch 30 seconds: chest doorway, lat hang, hip flexors, hamstrings, calves. Breathe slow.',
+};
+
 function templateProgram(profile) {
   const daysWanted = Math.min(6, Math.max(2, profile.daysPerWeek || 3));
-  const split = SPLITS[daysWanted] || SPLITS[3];
-  const days = split.map(d => ({
-    label: d.label,
-    title: d.title,
-    focus: d.focus,
-    exercises: pickExercises(d.muscles, profile.equipment, profile.limitations, 5).map(e => toPlanned(e, profile.goal)),
-  }));
+  const focused = profile.focusedMuscles || [];
+  const excluded = profile.excludedMuscles || [];
+  const rotate = profile.variety === 'Varied' ? null : profile.variety === 'Balanced' ? 1 : 0;
+  const days = splitDays(profile.split, daysWanted).map((d, di) => {
+    // Focused muscles pick first (their slots are guaranteed before the
+    // cap) and lead the session order; excluded muscles never appear.
+    const ordered = [...d.muscles.filter(m => focused.includes(m)), ...d.muscles.filter(m => !focused.includes(m))];
+    const dayRotate = rotate === null ? di * 2 + 1 : rotate * di;
+    const picked = pickExercises(ordered, profile.equipment, profile.limitations, 5, { excluded, rotate: dayRotate });
+    // A focused muscle in this day earns one extra exercise when the
+    // library + equipment can supply one that isn't already in.
+    for (const m of focused) {
+      if (!d.muscles.includes(m) || excluded.includes(m)) continue;
+      const extra = pickExercises([m], profile.equipment, profile.limitations, 99, { excluded, rotate: dayRotate })
+        .find(e => !picked.some(p => p.name === e.name));
+      if (extra) picked.push(extra);
+    }
+    const main = picked.map((e, i) => toPlanned(e, profile.goal, {
+      sets: (profile.setsOptions && profile.setsOptions.length) ? profile.setsOptions[i % profile.setsOptions.length] : null,
+      reps: (profile.repRanges && profile.repRanges.length) ? profile.repRanges[i % profile.repRanges.length] : null,
+      repStyle: profile.repStyle,
+    }));
+    if (profile.warmupSets && main.length) {
+      main[0] = { ...main[0], notes: `${main[0].notes} Add 2 light ramp-up warm-up sets before your first work set.` };
+    }
+    if (profile.supersets) {
+      for (let i = 0; i + 1 < main.length; i += 2) {
+        main[i] = { ...main[i], restSeconds: 0, notes: `${main[i].notes} Superset with ${main[i + 1].name} — go straight into it, rest after the pair.` };
+        main[i + 1] = { ...main[i + 1], notes: `${main[i + 1].notes} Superset with ${main[i].name} — rest after this one.` };
+      }
+    }
+    if (profile.dropsets && main.length) {
+      const last = main[main.length - 1];
+      main[main.length - 1] = { ...last, notes: `${last.notes} Final set is a dropset: drop the weight about 30% and keep repping to failure.` };
+    }
+    const exercises = [...main];
+    if (profile.warmup) exercises.unshift({ ...WARMUP_ENTRY });
+    if (profile.stretching) exercises.push({ ...STRETCH_ENTRY });
+    return { label: d.label, title: d.title, focus: d.focus, exercises };
+  });
   const splitNames = days.map(d => d.title).join(' · ');
+  const splitNote = profile.split && profile.split !== 'Auto' ? ` Built on your chosen split: ${profile.split}.` : '';
+  const deloadRule = profile.deload && profile.deload !== 'None'
+    ? ` Deload ${profile.deload.toLowerCase()}: in a deload week, halve your sets and drop loads about 40% — recover on purpose.`
+    : '';
   return {
     name: `${profile.goal} — ${daysWanted}-Day Starter`,
     summary: `A ${daysWanted}-day weekly split built from a built-in template, matched to your equipment.`,
-    rationale: 'This program came from the app\'s built-in starter template (the AI engine is not connected yet — it needs a model key on the server). The split, exercise picks, and starting efforts are matched to your goal, experience, equipment, and limitations, and the per-workout progression rules still adapt your next session from what you log.',
+    rationale: `This program came from the app's built-in starter template (the AI engine is not connected yet — it needs a model key on the server). The split, exercise picks, and starting efforts are matched to your goal, experience, equipment, and limitations, and the per-workout progression rules still adapt your next session from what you log.${splitNote}`,
     weeklySplit: splitNames,
-    progressionRule: 'When you complete every set of an exercise at the top of its rep range, the next session bumps the target slightly. When you miss most sets, it holds or eases off. One good session at a time.',
+    progressionRule: `When you complete every set of an exercise at the top of its rep range, the next session bumps the target slightly. When you miss most sets, it holds or eases off. One good session at a time.${deloadRule}`,
     days,
   };
 }
@@ -337,9 +448,10 @@ function ruleAdaptation({ completedWorkout, perfText, nextPlanned }) {
 
 /* ---------- fallback: library substitutions ---------- */
 
-function librarySubstitutions({ exerciseName, muscle, equipment, limitations }) {
+function librarySubstitutions({ exerciseName, muscle, equipment, limitations, excludedMuscles }) {
+  const excluded = excludedMuscles || [];
   const alts = LIBRARY
-    .filter(e => e.muscle === muscle && e.name !== exerciseName && equipmentOk(e, equipment) && !avoidByLimitation(e, limitations))
+    .filter(e => e.muscle === muscle && e.name !== exerciseName && !excluded.includes(e.muscle) && equipmentOk(e, equipment) && !avoidByLimitation(e, limitations))
     .slice(0, 3)
     .map(e => ({
       name: e.name,
@@ -359,6 +471,32 @@ const ADAPT_SHAPE = `{ "explanation": string, "changes": [{ "exercise": string, 
 const COACH_SHAPE = `{ "reply": string, "actionType": "none" | "adjust_today" | "substitute", "updatedExercises": [{ "name": string, "muscle": string, "sets": number, "reps": string, "targetWeight": string, "restSeconds": number, "notes": string }] }`;
 const SUB_SHAPE = `{ "alternatives": [{ "name": string, "muscle": string, "why": string, "sets": number, "reps": string, "cue": string }] }`;
 
+/* The athlete's saved training settings (Settings screen), spelled out
+ * for the model. Every line is a real instruction the program must
+ * honor — these are the same fields the fallback generator applies. */
+function settingsBlock(profile) {
+  const sets = (profile.setsOptions && profile.setsOptions.length) ? profile.setsOptions.join(', ') : null;
+  const reps = (profile.repRanges && profile.repRanges.length) ? profile.repRanges.join(', ') : null;
+  const structure = [
+    profile.warmup ? 'start every day with a 5-minute warm-up entry' : '',
+    profile.stretching ? 'end every day with a 5-minute stretching entry' : '',
+    profile.supersets ? 'pair exercises into supersets where sensible and say so in the notes' : '',
+    profile.dropsets ? 'make the final set of the last exercise each day a dropset and say so in the notes' : '',
+    profile.warmupSets ? 'note 2 ramp-up warm-up sets before the first work set of the first lift each day' : '',
+  ].filter(Boolean).join('; ');
+  return [
+    `- Split: ${profile.split && profile.split !== 'Auto' ? profile.split : "coach's choice — pick the split that fits the days per week"}`,
+    `- Variety: ${profile.variety || 'Consistent'} (Consistent = repeat the same proven exercises week to week; Varied = rotate exercises more)`,
+    `- Sets per exercise: ${sets ? `use only these set counts: ${sets}` : "coach's choice"}`,
+    `- Rep ranges: ${reps ? `use only these ranges: ${reps}` : "coach's choice"}`,
+    `- Rep style: ${profile.repStyle || 'Standard'}${profile.repStyle === 'To failure' ? ' (final set of each exercise to technical failure — note it)' : profile.repStyle === 'Tempo' ? ' (slow 3-second lowering — note it)' : ''}`,
+    `- Deload: ${profile.deload || 'None'}${profile.deload && profile.deload !== 'None' ? ' — state the deload cadence in the progression rule' : ''}`,
+    `- Focused muscles (bias extra volume toward these, program them first in their sessions): ${(profile.focusedMuscles || []).join(', ') || 'none'}`,
+    `- Excluded muscles (program NOTHING for these): ${(profile.excludedMuscles || []).join(', ') || 'none'}`,
+    structure ? `- Structure: ${structure}` : '',
+  ].filter(Boolean).join('\n');
+}
+
 async function generateProgram(profile, opts = {}) {
   if (!provider()) return { source: 'fallback', program: templateProgram(profile) };
   const steer = opts.steer ? `\n- Athlete's request for this rebuild: ${opts.steer}` : '';
@@ -374,6 +512,9 @@ ATHLETE
 - Limitations: ${profile.limitations || 'None'}
 - Session length: about ${profile.sessionMinutes} minutes${steer}${history}
 
+TRAINING SETTINGS — honor all of these:
+${settingsBlock(profile)}
+
 Build exactly ${profile.daysPerWeek} days, 4-7 exercises each, using only the available equipment and respecting limitations. Use the logged performance to set realistic starting target weights/efforts. Explain in the rationale what changed versus a generic program and why.`
     : `You are an expert strength coach building a training program for one person.
 
@@ -385,6 +526,9 @@ ONBOARDING
 - Injuries / limitations / things to avoid: ${profile.limitations || 'None reported'}
 - Session length available: about ${profile.sessionMinutes} minutes
 
+TRAINING SETTINGS — honor all of these:
+${settingsBlock(profile)}
+
 Build a complete weekly program with exactly ${profile.daysPerWeek} training days. For each day give 4-7 exercises that only use the available equipment and respect every limitation. Sets should be 2-5 per exercise. Reps as a range like "8-10" or a single scheme like "5". Target weights: give a concrete starting suggestion the lifter can act on (a weight if the equipment implies one, otherwise an effort cue like "RPE 7 — leaves 3 reps in reserve"). Rest seconds 45-180 based on the lift. Notes: one short form cue per exercise. The rationale must briefly explain why this split and exercise selection fits THIS goal, experience, equipment, and limitations.`;
   const program = await completeJson(prompt, PROGRAM_SHAPE);
   return { source: 'ai', program };
@@ -395,7 +539,7 @@ async function adaptNextSession(input) {
   const { profile, completedWorkout, perfText, nextWorkout, nextPlanned } = input;
   const prompt = `You are an expert strength coach adapting the NEXT session based on what the athlete actually did.
 
-ATHLETE: goal ${profile?.goal ?? 'general fitness'}, experience ${profile?.experience ?? 'intermediate'}, limitations: ${profile?.limitations || 'none'}.
+ATHLETE: goal ${profile?.goal ?? 'general fitness'}, experience ${profile?.experience ?? 'intermediate'}, limitations: ${profile?.limitations || 'none'}, focused muscles: ${(profile?.focusedMuscles || []).join(', ') || 'none'}, excluded muscles (never program these): ${(profile?.excludedMuscles || []).join(', ') || 'none'}.
 
 JUST COMPLETED — "${completedWorkout.title}" (${completedWorkout.focus})
 ${perfText}
@@ -421,6 +565,7 @@ async function coachReply(input) {
   const prompt = `You are the athlete's personal AI coach inside their workout app. Be direct, knowledgeable, and brief — a few short paragraphs max, plain language, no hype.
 
 ATHLETE: goal ${profile?.goal ?? '—'}, experience ${profile?.experience ?? '—'}, equipment ${((profile && profile.equipment) || []).join(', ') || 'full gym'}, limitations: ${profile?.limitations || 'none reported'}.
+SETTINGS: ${profile ? `split ${profile.split || 'Auto'}, trains ${profile.daysPerWeek ?? '—'}x/week for about ${profile.sessionMinutes ?? '—'} min, variety ${profile.variety || 'Consistent'}, sets per exercise ${(profile.setsOptions && profile.setsOptions.length) ? profile.setsOptions.join('/') : "coach's choice"}, rep ranges ${(profile.repRanges && profile.repRanges.length) ? profile.repRanges.join(', ') : "coach's choice"}, rep style ${profile.repStyle || 'Standard'}, deload ${profile.deload || 'None'}, focused muscles: ${(profile.focusedMuscles || []).join(', ') || 'none'}, excluded muscles: ${(profile.excludedMuscles || []).join(', ') || 'none'}, warmup ${profile.warmup ? 'on' : 'off'}, stretching ${profile.stretching ? 'on' : 'off'}, supersets ${profile.supersets ? 'on' : 'off'}, dropsets ${profile.dropsets ? 'on' : 'off'}, warmup sets ${profile.warmupSets ? 'on' : 'off'}` : 'none saved yet'}.
 PROGRAM: ${program ? `${program.name} — ${program.weeklySplit}. Why it's built this way: ${program.rationale}` : 'none yet'}
 NEXT WORKOUT: ${targetDesc}
 RECENT COMPLETED WORKOUTS: ${recentDoneText || 'none yet'}
@@ -440,7 +585,7 @@ RULES
 async function substitutions(input) {
   if (!provider()) return { source: 'fallback', alternatives: librarySubstitutions(input) };
   const prompt = `An athlete needs substitutes for "${input.exerciseName}"${input.muscle ? ` (targets: ${input.muscle})` : ''}. Reason: ${input.reason}.
-Their available equipment: ${(input.equipment || []).join(', ') || 'full gym'}. Limitations: ${input.limitations || 'none'}. Experience: ${input.experience ?? 'intermediate'}.
+Their available equipment: ${(input.equipment || []).join(', ') || 'full gym'}. Limitations: ${input.limitations || 'none'}. Excluded muscles (never suggest these): ${(input.excludedMuscles || []).join(', ') || 'none'}. Experience: ${input.experience ?? 'intermediate'}.
 Give exactly 3 alternatives that hit the same muscles, only use their equipment, and respect their limitations. For each: why it works as a replacement, sets, a reps range, and one short form cue.`;
   const result = await completeJson(prompt, SUB_SHAPE);
   return { source: 'ai', alternatives: result.alternatives || [] };

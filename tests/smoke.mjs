@@ -447,5 +447,178 @@ console.log('— Meta Model API provider (local mock, dummy key) —');
   } finally { proc.kill(); mock.close(); }
 }
 
+/* =============== 9. settings (profile save, planned-week rebuild) =============== */
+console.log('— settings (Gravl-style training settings, all wired) —');
+{
+  const { proc, base } = await boot(18749, tmp('settings'));
+  const a = client(base);
+  const b = client(base);
+  try {
+    let r = await a('POST', '/api/auth/signup', { username: 'settingslifter', password: 'settings-pass-1' });
+    check('settings: sign-up works', r.status === 200);
+
+    r = await a('GET', '/api/bootstrap');
+    check('settings: bootstrap names the account', r.json.username === 'settingslifter', JSON.stringify(r.json.username));
+
+    r = await a('POST', '/api/profile', { goal: 'Build muscle', experience: 'Intermediate — 1–3 years', daysPerWeek: 3, equipment: ['Dumbbells'], limitations: '', sessionMinutes: 60 });
+    check('settings: save before onboarding is refused', r.status === 400);
+
+    r = await a('POST', '/api/onboarding', {
+      goal: 'Build muscle', experience: 'Intermediate — 1–3 years', daysPerWeek: 3,
+      equipment: ['Barbell & rack', 'Dumbbells', 'Bench'], limitations: '', sessionMinutes: 60,
+    });
+    check('settings: onboarding builds the starting program', r.status === 200, JSON.stringify(r.json));
+
+    r = await a('GET', '/api/bootstrap');
+    check('settings: defaults ride the profile', r.json.profile.split === 'Auto' && r.json.profile.variety === 'Consistent'
+      && r.json.profile.restTimer === true && r.json.profile.supersets === false && r.json.profile.setsOptions.length === 0,
+      JSON.stringify(r.json.profile));
+
+    // Log one completed workout so there is history the save must not touch.
+    const first = r.json.workouts.find(w => w.status === 'planned');
+    const exs = JSON.parse(first.exercisesJson);
+    await a('POST', `/api/workouts/${first.id}/start`, {});
+    const logged = exs.map((ex, i) => i !== 0 ? ex : {
+      ...ex, sets: ex.sets.map(s => ({ ...s, done: true, actualReps: 10, actualWeight: 100 })),
+    });
+    await a('POST', `/api/workouts/${first.id}/update`, { exercisesJson: JSON.stringify(logged) });
+    r = await a('POST', `/api/workouts/${first.id}/complete`, { durationSec: 2700 });
+    check('settings: one workout logged', r.status === 200);
+    r = await a('GET', '/api/bootstrap');
+    const historyBefore = r.json.workouts.filter(w => w.status === 'completed').length;
+    check('settings: history holds the finished workout', historyBefore === 1);
+
+    // The big save: new goal, 4 days, 45 min, PPL split, structure on.
+    const bigSave = {
+      goal: 'Lose fat', experience: 'Intermediate — 1–3 years', daysPerWeek: 4,
+      equipment: ['Barbell & rack', 'Dumbbells', 'Bench'], limitations: 'Left knee cranky', sessionMinutes: 45,
+      split: 'Push, Pull, Legs', variety: 'Consistent', setsOptions: [3, 4, 5], repRanges: ['8-12', '12-15'],
+      repStyle: 'Standard', deload: 'None', focusedMuscles: ['Glutes'], excludedMuscles: ['Calves'],
+      warmup: true, stretching: false, supersets: true, dropsets: false, warmupSets: false, restTimer: true,
+    };
+    r = await a('POST', '/api/profile', bigSave);
+    check('settings: save accepted', r.status === 200 && r.json.ok === true, JSON.stringify(r.json).slice(0, 200));
+    check('settings: save rebuilt the program', r.json.regenerated === true, JSON.stringify(r.json));
+
+    r = await a('GET', '/api/bootstrap');
+    check('settings: profile carries the new answers', r.json.profile.goal === 'Lose fat' && r.json.profile.daysPerWeek === 4
+      && r.json.profile.sessionMinutes === 45 && r.json.profile.split === 'Push, Pull, Legs' && r.json.profile.supersets === true,
+      JSON.stringify(r.json.profile));
+    const planned = r.json.workouts.filter(w => w.status === 'planned');
+    check('settings: planned week matches the new days/week', planned.length === 4, `got ${planned.length}`);
+    check('settings: completed history untouched', r.json.workouts.filter(w => w.status === 'completed').length === historyBefore);
+    check('settings: PRs and exercise history untouched', r.json.prs.length === 0 && Object.keys(r.json.exerciseHistory).length === 0);
+
+    const days = planned.map(w => ({ w, exs: JSON.parse(w.exercisesJson) }));
+    check('settings: warmup leads every generated day', days.every(({ exs }) => exs.length > 0 && /Warm-Up/.test(exs[0].name)),
+      JSON.stringify(days.map(({ w, exs }) => [w.title, exs[0] && exs[0].name])));
+    check('settings: excluded muscle never programmed', days.every(({ exs }) => exs.every(e => e.muscle !== 'Calves')));
+    const main = days.flatMap(({ exs }) => exs.filter(e => e.muscle !== 'Warm-up' && e.muscle !== 'Cool-down'));
+    check('settings: set counts come from the saved scheme', main.length > 0 && main.every(e => [3, 4, 5].includes(e.sets.length)),
+      JSON.stringify(main.map(e => e.sets.length)));
+    check('settings: rep ranges come from the saved scheme', main.every(e => ['8-12', '12-15'].includes(e.sets[0].reps)),
+      JSON.stringify([...new Set(main.map(e => e.sets[0].reps))]));
+    check('settings: supersets are marked in the plan', days.some(({ exs }) => exs.some(e => /Superset/.test(e.notes || ''))));
+    const legs = days.find(({ w }) => w.title === 'Legs');
+    check('settings: focused muscle leads its session', !!legs && legs.exs.filter(e => e.muscle !== 'Warm-up')[0].muscle === 'Glutes',
+      legs ? JSON.stringify(legs.exs.map(e => e.muscle)) : 'no Legs day');
+
+    // A tools-only change saves without rebuilding the week.
+    const plannedIds = planned.map(w => w.id).join(',');
+    r = await a('POST', '/api/profile', { ...bigSave, restTimer: false });
+    check('settings: tools-only save does not rebuild', r.status === 200 && r.json.regenerated === false, JSON.stringify(r.json));
+    r = await a('GET', '/api/bootstrap');
+    check('settings: rest-timer preference saved', r.json.profile.restTimer === false);
+    check('settings: planned week kept on a tools-only save',
+      r.json.workouts.filter(w => w.status === 'planned').map(w => w.id).join(',') === plannedIds);
+
+    r = await a('POST', '/api/profile', { goal: 'Lose fat', experience: 'Intermediate — 1–3 years', daysPerWeek: 9, equipment: [], limitations: '', sessionMinutes: 45 });
+    check('settings: out-of-range days refused', r.status === 400);
+    r = await a('POST', '/api/profile', {
+      goal: 'Lose fat', experience: 'Intermediate — 1–3 years', daysPerWeek: 4, equipment: ['Dumbbells'], limitations: '', sessionMinutes: 45, split: 'Banana',
+    });
+    check('settings: unknown split refused', r.status === 400);
+
+    // Isolation: a second account's profile is its own.
+    r = await b('POST', '/api/auth/signup', { username: 'otherlifter', password: 'other-pass-1' });
+    check('settings: second sign-up works', r.status === 200 && r.json.claimedGravl === false);
+    await b('POST', '/api/onboarding', {
+      goal: 'Get stronger', experience: 'Beginner — under a year', daysPerWeek: 3,
+      equipment: ['Dumbbells'], limitations: '', sessionMinutes: 60,
+    });
+    r = await b('GET', '/api/bootstrap');
+    check("settings: second account keeps its own answers", r.json.profile.daysPerWeek === 3 && r.json.profile.supersets === false && r.json.profile.goal === 'Get stronger',
+      JSON.stringify(r.json.profile));
+    r = await a('GET', '/api/bootstrap');
+    check("settings: first account unaffected by the second", r.json.profile.daysPerWeek === 4 && r.json.profile.supersets === true);
+
+    // The served client carries the Settings screen.
+    const clientRes = await fetch(`${base}/app.js`);
+    const clientJs = await clientRes.text();
+    check('settings: client ships the Settings screen', clientJs.includes('settingsTab') && clientJs.includes('/api/profile') && clientJs.includes("['settings', 'Settings']"));
+  } finally { proc.kill(); }
+}
+
+/* =============== 10. settings feed generation + coach (Meta mock) =============== */
+console.log('— settings feed generation + coach context (Meta mock) —');
+{
+  const prompts = [];
+  const mock = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', d => { raw += d; });
+    req.on('end', () => {
+      const body = JSON.parse(raw || '{}');
+      const content = (body.messages && body.messages[0] && body.messages[0].content) || '';
+      prompts.push(content);
+      const payload = content.includes('"weeklySplit"')
+        ? {
+            name: 'Mock Program', summary: 'Built by the mock.', rationale: 'Mock rationale.',
+            weeklySplit: 'Push · Pull · Legs', progressionRule: 'Mock rule.',
+            days: [1, 2, 3].map(i => ({
+              label: `Day ${i}`, title: `Mock Day ${i}`, focus: 'Full body',
+              exercises: [{ name: 'Barbell Bench Press', muscle: 'Chest', sets: 3, reps: '8-12', targetWeight: 'RPE 7', restSeconds: 90, notes: 'Mock cue.' }],
+            })),
+          }
+        : { reply: 'Mock Wonder coach reply.', actionType: 'none', updatedExercises: [] };
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(payload) } }] }));
+    });
+  });
+  await new Promise(r => mock.listen(0, '127.0.0.1', r));
+  const mockBase = `http://127.0.0.1:${mock.address().port}/v1`;
+  const { proc, base } = await boot(18750, tmp('settingsmeta'), {
+    MODEL_API_KEY: 'dummy-meta-key', META_MODEL_API_BASE: mockBase,
+  });
+  const api = client(base);
+  try {
+    await api('POST', '/api/auth/signup', { username: 'coachlifter', password: 'coach-pass-1' });
+    const sample = JSON.parse(fs.readFileSync(path.join(ROOT, 'tests', 'fixtures', 'sample-import.json'), 'utf8'));
+    let r = await api('POST', '/api/import', sample);
+    check('settings+coach: import gives a starting profile', r.status === 200 && r.json.imported.program === 'Sample Imported Program', JSON.stringify(r.json).slice(0, 200));
+
+    r = await api('POST', '/api/profile', {
+      goal: 'Sports performance', experience: 'Intermediate — 1–3 years', daysPerWeek: 3,
+      equipment: ['Barbell & rack', 'Dumbbells', 'Bench'], limitations: '', sessionMinutes: 60,
+      split: 'Auto', variety: 'Consistent', setsOptions: [], repRanges: [],
+      repStyle: 'Standard', deload: 'None', focusedMuscles: ['Back'], excludedMuscles: [],
+      warmup: false, stretching: false, supersets: true, dropsets: false, warmupSets: false, restTimer: true,
+    });
+    check('settings+coach: save accepted + rebuilt via the model', r.status === 200 && r.json.regenerated === true, JSON.stringify(r.json).slice(0, 200));
+    check('settings+coach: generation prompt carried the new goal + settings',
+      prompts.some(p => p.includes('Sports performance') && p.includes('Focused muscles') && p.includes('Back')),
+      prompts.length ? prompts[0].slice(0, 200) : 'no prompts captured');
+
+    r = await api('GET', '/api/bootstrap');
+    check('settings+coach: profile shows the new goal', r.json.profile.goal === 'Sports performance' && r.json.profile.supersets === true);
+
+    prompts.length = 0;
+    r = await api('POST', '/api/coach/send', { content: 'What should I focus on?' });
+    check('settings+coach: coach send accepted', r.status === 200, JSON.stringify(r.json).slice(0, 200));
+    check('settings+coach: coach context carries the saved settings',
+      prompts.some(p => p.includes('Sports performance') && p.includes('focused muscles: Back') && p.includes('supersets on')),
+      prompts.length ? prompts[prompts.length - 1].slice(0, 300) : 'no prompts captured');
+  } finally { proc.kill(); mock.close(); }
+}
+
 console.log(failures ? `\n${failures} FAILURE(S)` : '\nALL GREEN');
 process.exit(failures ? 1 : 0);

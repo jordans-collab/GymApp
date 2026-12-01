@@ -23,6 +23,7 @@ const api = {
   },
   bootstrap: () => api.call('/api/bootstrap'),
   completeOnboarding: (a) => api.call('/api/onboarding', { method: 'POST', body: a }),
+  saveProfile: (a) => api.call('/api/profile', { method: 'POST', body: a }),
   regenerateProgram: (steer) => api.call('/api/regenerate', { method: 'POST', body: { steer } }),
   startWorkout: (id) => api.call(`/api/workouts/${id}/start`, { method: 'POST', body: {} }),
   updateWorkout: (id, exercisesJson) => api.call(`/api/workouts/${id}/update`, { method: 'POST', body: { exercisesJson } }),
@@ -88,6 +89,7 @@ const state = {
   editProfile: false,
   steer: '',
   confirmReset: false,
+  settingsFlash: '',
 };
 
 async function refresh() {
@@ -398,7 +400,10 @@ function sessionView(workout, onFinished) {
   function patchSet(ei, si, patch, openTimer = false) {
     const next = exs.map((ex, i) => i !== ei ? ex : { ...ex, sets: ex.sets.map((s, j) => j !== si ? s : { ...s, ...patch }) });
     persist(next);
-    if (openTimer) showRestTimer(exs[ei]?.restSeconds ?? 90);
+    // The rest timer is a Settings toggle (Tools → Rest timer).
+    if (openTimer && !(state.data && state.data.profile && state.data.profile.restTimer === false)) {
+      showRestTimer(exs[ei]?.restSeconds ?? 90);
+    }
     draw();
   }
 
@@ -474,6 +479,196 @@ function coachView(messages) {
 
   draw();
   return wrap;
+}
+
+/* ================= Settings ================= */
+const SPLITS_UI = ['Auto', 'Push, Pull, Legs', 'Upper, Lower', 'Full Body', 'Body Part Split'];
+const VARIETY_UI = ['Consistent', 'Balanced', 'Varied'];
+const REP_STYLES_UI = ['Standard', 'To failure', 'Tempo'];
+const DELOADS_UI = ['None', 'Every 4 weeks', 'Every 6 weeks', 'Every 8 weeks'];
+const MUSCLES_UI = ['Chest', 'Back', 'Shoulders', 'Biceps', 'Triceps', 'Quads', 'Hamstrings', 'Glutes', 'Calves', 'Core'];
+
+function settingsTab(data) {
+  const pre = data.profile || {};
+  const f = {
+    split: SPLITS_UI.includes(pre.split) ? pre.split : 'Auto',
+    goal: GOALS.includes(pre.goal) ? pre.goal : GOALS[0],
+    experience: LEVELS.includes(pre.experience) ? pre.experience : LEVELS[1],
+    variety: VARIETY_UI.includes(pre.variety) ? pre.variety : 'Consistent',
+    days: pre.daysPerWeek || 3,
+    minutes: pre.sessionMinutes || 60,
+    equip: pre.equipment && pre.equipment.length ? [...pre.equipment] : ['Barbell & rack', 'Dumbbells', 'Bench'],
+    setsText: (pre.setsOptions || []).join(', '),
+    repsText: (pre.repRanges || []).join(', '),
+    repStyle: REP_STYLES_UI.includes(pre.repStyle) ? pre.repStyle : 'Standard',
+    deload: DELOADS_UI.includes(pre.deload) ? pre.deload : 'None',
+    focused: [...(pre.focusedMuscles || [])],
+    excluded: [...(pre.excludedMuscles || [])],
+    limitations: pre.limitations || '',
+    warmup: !!pre.warmup, stretching: !!pre.stretching, supersets: !!pre.supersets,
+    dropsets: !!pre.dropsets, warmupSets: !!pre.warmupSets,
+    restTimer: pre.restTimer !== false,
+    error: '',
+    pending: false,
+  };
+  const root = h('div', {});
+
+  function draw() {
+    const chip = (active, label, fn) => h('button', {
+      type: 'button', class: `chip${active ? ' chip-on' : ''}`, 'aria-pressed': active, onclick: fn,
+    }, label);
+    const section = (title, ...kids) => h('section', { class: 'section' },
+      h('h2', { class: 'h-sec' }, title), ...kids);
+    const toggle = (title, desc, key) => h('div', { class: 'toggle-row' },
+      h('div', {},
+        h('p', { class: 't' }, title),
+        h('p', { class: 'd' }, desc)),
+      h('button', {
+        type: 'button', class: `chip${f[key] ? ' chip-on' : ''}`, 'aria-pressed': f[key],
+        'aria-label': `${title} ${f[key] ? 'on' : 'off'}`,
+        onclick: () => { f[key] = !f[key]; draw(); },
+      }, f[key] ? 'On' : 'Off'));
+
+    const saveBtn = h('button', {
+      type: 'button', class: 'btn-big', disabled: f.pending || f.equip.length === 0,
+      onclick: async () => {
+        // Parse the free-text schemes here so typos surface as a plain
+        // error instead of silently saving something else.
+        const setsOptions = [];
+        if (f.setsText.trim()) {
+          for (const tok of f.setsText.split(',').map(s => s.trim()).filter(Boolean)) {
+            const n = Number(tok);
+            if (!Number.isInteger(n) || n < 1 || n > 8) { f.error = 'Number of sets: use whole numbers separated by commas, like 3, 4, 5.'; draw(); return; }
+            if (!setsOptions.includes(n)) setsOptions.push(n);
+          }
+        }
+        const repRanges = [];
+        if (f.repsText.trim()) {
+          for (const tok of f.repsText.split(',').map(s => s.trim()).filter(Boolean)) {
+            const norm = tok.replace(/\s+/g, '');
+            if (!/^\d{1,3}-\d{1,3}$/.test(norm) && !/^\d{1,3}$/.test(norm)) { f.error = 'Rep ranges: use ranges separated by commas, like 8-12, 12-15.'; draw(); return; }
+            if (!repRanges.includes(norm)) repRanges.push(norm);
+          }
+        }
+        f.pending = true; f.error = ''; draw();
+        try {
+          const d = await api.saveProfile({
+            goal: f.goal, experience: f.experience, daysPerWeek: f.days,
+            equipment: f.equip, limitations: f.limitations, sessionMinutes: f.minutes,
+            split: f.split, variety: f.variety, setsOptions, repRanges,
+            repStyle: f.repStyle, deload: f.deload,
+            focusedMuscles: f.focused, excludedMuscles: f.excluded,
+            warmup: f.warmup, stretching: f.stretching, supersets: f.supersets,
+            dropsets: f.dropsets, warmupSets: f.warmupSets, restTimer: f.restTimer,
+          });
+          state.settingsFlash = d.regenerated
+            ? 'Saved — your planned week was rebuilt to match. Completed history and PRs are untouched.'
+            : 'Saved. Your coach works from these on its next message.';
+          await refresh();
+        } catch (e) {
+          f.pending = false;
+          f.error = `Couldn't save — ${e.message}`;
+          draw();
+        }
+      },
+    }, f.pending ? 'Saving…' : 'Save settings');
+
+    root.replaceChildren(
+      h('p', { class: 'kicker' }, 'Your account & training'),
+      h('h1', { class: 'h1' }, 'Settings'),
+      state.settingsFlash ? h('div', { class: 'flash', role: 'status', style: 'margin-top:16px' },
+        h('p', { style: 'font-size:15px;font-weight:600' }, state.settingsFlash)) : null,
+      h('div', { class: 'profile-grid' },
+        h('div', { class: 'cell' }, h('p', { class: 'k' }, 'Username'), h('p', { class: 'v' }, data.username || '—')),
+        h('div', { class: 'cell' }, h('p', { class: 'k' }, 'AI brain'),
+          h('p', { class: 'v' }, data.ai && data.ai.live ? data.ai.label : 'Not connected'))),
+      data.ai && data.ai.live ? null
+        : h('p', { class: 'dim', style: 'margin-top:8px;font-size:14px' }, 'No AI brain is connected on the server — built-in program rules answer instead, and say so.'),
+      section('Split', h('div', { class: 'chip-row' },
+        SPLITS_UI.map(s => chip(f.split === s, s === 'Auto' ? 'Auto — coach picks' : s, () => { f.split = s; draw(); })))),
+      section('Your goal', h('div', { class: 'chip-row' },
+        GOALS.map(g => chip(f.goal === g, g, () => { f.goal = g; draw(); })))),
+      section('Experience', h('div', { class: 'chip-row' },
+        LEVELS.map(l => chip(f.experience === l, l, () => { f.experience = l; draw(); })))),
+      section('Variety', h('div', { class: 'chip-row' },
+        VARIETY_UI.map(v => chip(f.variety === v, v, () => { f.variety = v; draw(); })))),
+      section('Workouts per week', h('div', { class: 'chip-row' },
+        [2, 3, 4, 5, 6].map(d => h('button', {
+          type: 'button', class: `day-btn${f.days === d ? ' day-btn-on' : ''}`,
+          'aria-label': `${d} workouts per week`, 'aria-pressed': f.days === d,
+          onclick: () => { f.days = d; draw(); },
+        }, d)))),
+      section('Workout duration', h('div', { class: 'chip-row' },
+        [45, 60, 75, 90].map(m => h('button', {
+          type: 'button', class: `min-btn${f.minutes === m ? ' min-btn-on' : ''}`,
+          'aria-label': `${m} minutes per workout`, 'aria-pressed': f.minutes === m,
+          onclick: () => { f.minutes = m; draw(); },
+        }, `${m} min`)))),
+      section('Equipment you have', h('div', { class: 'chip-row' },
+        EQUIP.map(e => chip(f.equip.includes(e), e, () => {
+          f.equip = f.equip.includes(e) ? f.equip.filter(x => x !== e) : [...f.equip, e]; draw();
+        })))),
+      h('section', { class: 'section' },
+        h('label', { class: 'h-sec', for: 'sets-options' }, 'Number of sets'),
+        h('p', { class: 'dim', style: 'font-size:14px' }, 'The set counts the generator can give an exercise. Blank = coach\'s choice.'),
+        h('input', {
+          id: 'sets-options', class: 'input', style: 'margin-top:8px', inputmode: 'numeric',
+          placeholder: 'e.g. 3, 4, 5', value: f.setsText,
+          oninput: (e) => { f.setsText = e.target.value; },
+        })),
+      h('section', { class: 'section' },
+        h('label', { class: 'h-sec', for: 'rep-ranges' }, 'Rep ranges'),
+        h('p', { class: 'dim', style: 'font-size:14px' }, 'The rep ranges the generator can use. Blank = coach\'s choice.'),
+        h('input', {
+          id: 'rep-ranges', class: 'input', style: 'margin-top:8px',
+          placeholder: 'e.g. 8-12, 12-15', value: f.repsText,
+          oninput: (e) => { f.repsText = e.target.value; },
+        })),
+      section('Rep style', h('div', { class: 'chip-row' },
+        REP_STYLES_UI.map(r => chip(f.repStyle === r, r, () => { f.repStyle = r; draw(); })))),
+      section('Deload periods', h('div', { class: 'chip-row' },
+        DELOADS_UI.map(d => chip(f.deload === d, d, () => { f.deload = d; draw(); })))),
+      section('Focused muscles', h('p', { class: 'dim', style: 'font-size:14px' }, 'Extra volume lands on these — they lead their sessions.'),
+        h('div', { class: 'chip-row' },
+          MUSCLES_UI.map(m => chip(f.focused.includes(m), m, () => {
+            f.focused = f.focused.includes(m) ? f.focused.filter(x => x !== m) : [...f.focused, m];
+            f.excluded = f.excluded.filter(x => x !== m); draw();
+          })))),
+      section('Excluded muscles', h('p', { class: 'dim', style: 'font-size:14px' }, 'Nothing gets programmed for these.'),
+        h('div', { class: 'chip-row' },
+          MUSCLES_UI.map(m => chip(f.excluded.includes(m), m, () => {
+            f.excluded = f.excluded.includes(m) ? f.excluded.filter(x => x !== m) : [...f.excluded, m];
+            f.focused = f.focused.filter(x => x !== m); draw();
+          })))),
+      h('section', { class: 'section' },
+        h('label', { class: 'h-sec', for: 'set-limitations' }, 'Injuries or limitations'),
+        h('p', { class: 'dim', style: 'font-size:14px' }, 'Anything the coach should program around.'),
+        h('textarea', {
+          id: 'set-limitations', class: 'input', rows: 3, style: 'margin-top:8px',
+          placeholder: 'e.g. Left shoulder hurts on overhead press; avoid heavy deadlifts',
+          value: f.limitations,
+          oninput: (e) => { f.limitations = e.target.value; },
+        })),
+      h('section', { class: 'section' },
+        h('h2', { class: 'h-sec' }, 'Workout options'),
+        toggle('Warmup', 'Start every workout with a 5-minute warm-up.', 'warmup'),
+        toggle('Stretching', 'End every workout with a 5-minute stretch.', 'stretching'),
+        toggle('Supersets', 'Pair exercises back-to-back with rest after the pair.', 'supersets'),
+        toggle('Dropsets', 'The last exercise of each day finishes with a dropset.', 'dropsets'),
+        toggle('Warmup sets', 'Ramp-up sets noted before the first big lift.', 'warmupSets')),
+      h('section', { class: 'section' },
+        h('h2', { class: 'h-sec' }, 'Tools'),
+        toggle('Rest timer', 'Pop the rest timer after each set you check off.', 'restTimer')),
+      f.error ? h('p', { class: 'err-box', role: 'alert' }, f.error) : null,
+      f.equip.length === 0 ? h('p', { style: 'text-align:center;font-size:14px;margin-top:12px;color:var(--hot)' },
+        'Pick at least one equipment option so the coach knows what you can train with.') : null,
+      saveBtn,
+      h('p', { class: 'dim', style: 'text-align:center;font-size:14px;margin-top:12px' },
+        'Saving rebuilds your planned week to match — completed history and PRs are never touched.'),
+    );
+  }
+  draw();
+  return root;
 }
 
 /* ================= Tabs ================= */
@@ -735,13 +930,14 @@ function render() {
       ...(brainOn ? [h('p', { class: 'brain-label' }, data.ai.label)] : []),
       coachView(data.coachMessages));
   } else if (state.tab === 'history') main.append(historyTab(data));
+  else if (state.tab === 'settings') main.append(settingsTab(data));
 
   const nav = h('nav', { class: 'nav', 'aria-label': 'Main' },
     h('div', { class: 'nav-inner' },
-      [['today', 'Today'], ['program', 'Program'], ['coach', 'Coach'], ['history', 'History']].map(([t, label]) =>
+      [['today', 'Today'], ['program', 'Program'], ['coach', 'Coach'], ['history', 'History'], ['settings', 'Settings']].map(([t, label]) =>
         h('button', {
           type: 'button', class: state.tab === t ? 'on' : '', 'aria-current': state.tab === t ? 'page' : null,
-          onclick: () => { state.tab = t; render(); window.scrollTo(0, 0); },
+          onclick: () => { state.tab = t; state.settingsFlash = ''; render(); window.scrollTo(0, 0); },
         }, label)),
       h('button', {
         type: 'button', 'aria-label': 'Sign out',
