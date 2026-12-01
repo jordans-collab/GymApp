@@ -218,6 +218,28 @@ const LIBRARY = [
   { name: 'Hanging Knee Raise', muscle: 'Core', equipment: ['Pull-up bar'], sets: 3, reps: '10-15', restSeconds: 60, cue: 'Curl your pelvis up — do not just lift your legs.' },
 ];
 
+/* Extra library: Smith-machine and cardio entries. These are NOT
+ * part of LIBRARY on purpose — the template generator and the
+ * substitution engine keep picking from LIBRARY exactly as before.
+ * The extras exist for the quick-edit picker (Today screen) and as
+ * the naming reference for coach-driven equipment swaps: the names
+ * match the athlete's own Gravl history ("Smith Machine Bench
+ * Press", "Smith Machine Bent Over Row", "Treadmill"). */
+const EXTRA_LIBRARY = [
+  { name: 'Smith Machine Bench Press', muscle: 'Chest', equipment: ['Machines'], sets: 4, reps: '6-8', restSeconds: 150, cue: 'Bar at mid-chest, elbows at 45°, press up in the fixed path — rack the hooks if a rep stalls.' },
+  { name: 'Smith Machine Incline Bench Press', muscle: 'Chest', equipment: ['Machines'], sets: 3, reps: '8-12', restSeconds: 90, cue: 'Bench at 30-45° under the bar, press over your upper chest.' },
+  { name: 'Smith Machine Bent Over Row', muscle: 'Back', equipment: ['Machines'], sets: 4, reps: '6-10', restSeconds: 120, cue: 'Flat back, hinge to 45°, pull the bar to your lower ribs.' },
+  { name: 'Smith Machine Squat', muscle: 'Quads', equipment: ['Machines'], sets: 4, reps: '5-8', restSeconds: 180, cue: 'Feet slightly forward of the bar, sit down between your heels, drive up through mid-foot.' },
+  { name: 'Smith Machine Romanian Deadlift', muscle: 'Hamstrings', equipment: ['Machines'], sets: 3, reps: '8-10', restSeconds: 120, cue: 'Hinge at the hips, soft knees, bar slides down your thighs, flat back.' },
+  { name: 'Smith Machine Hip Thrust', muscle: 'Glutes', equipment: ['Machines'], sets: 3, reps: '8-12', restSeconds: 90, cue: 'Upper back on a bench, bar over your hips, squeeze your glutes hard at the top.' },
+  { name: 'Smith Machine Shoulder Press', muscle: 'Shoulders', equipment: ['Machines'], sets: 4, reps: '5-8', restSeconds: 120, cue: 'Seat set so the bar starts at chin height, press straight up, no lean-back.' },
+  { name: 'Smith Machine Calf Raise', muscle: 'Calves', equipment: ['Machines'], sets: 3, reps: '12-15', restSeconds: 60, cue: 'Balls of your feet on a step, full stretch at the bottom, pause at the top.' },
+  { name: 'Treadmill', muscle: 'Cardio', equipment: ['Machines'], sets: 1, reps: '20 min', restSeconds: 0, cue: 'Steady climb — hold the pace for the full time, breathe through your nose while you can.' },
+  { name: 'Stationary Bike', muscle: 'Cardio', equipment: ['Machines'], sets: 1, reps: '20 min', restSeconds: 0, cue: 'Steady aerobic effort — you could speak in short sentences.' },
+  { name: 'Rowing Machine', muscle: 'Cardio', equipment: ['Machines'], sets: 1, reps: '20 min', restSeconds: 0, cue: 'Legs, hips, then arms on the pull; reverse the order on the way back.' },
+  { name: 'Stair Climber', muscle: 'Cardio', equipment: ['Machines'], sets: 1, reps: '20 min', restSeconds: 0, cue: 'Full steps, tall posture, light touch on the rails only for balance.' },
+];
+
 function equipmentOk(ex, equipment) {
   if (!ex.equipment.length) return true; // bodyweight
   if (!equipment.length) return true;    // "full gym" — nothing recorded
@@ -623,7 +645,43 @@ function librarySubstitutions({ exerciseName, muscle, equipment, limitations, ex
 
 const PROGRAM_SHAPE = `{ "name": string, "summary": string, "rationale": string, "weeklySplit": string, "progressionRule": string, "days": [{ "label": string, "title": string, "focus": string, "exercises": [{ "name": string, "muscle": string, "sets": number, "reps": string, "targetWeight": string, "restSeconds": number, "notes": string }] }] }`;
 const ADAPT_SHAPE = `{ "explanation": string, "changes": [{ "exercise": string, "change": string, "reason": string }], "nextExercises": [{ "name": string, "muscle": string, "sets": number, "reps": string, "targetWeight": string, "restSeconds": number, "notes": string }] }`;
-const COACH_SHAPE = `{ "reply": string, "actionType": "none" | "adjust_today" | "substitute", "updatedExercises": [{ "name": string, "muscle": string, "sets": number, "reps": string, "targetWeight": string, "restSeconds": number, "notes": string }] }`;
+const COACH_SHAPE = `{ "reply": string, "actionType": "none" | "adjust_today" | "substitute", "updatedExercises": [{ "name": string, "muscle": string, "sets": number, "reps": string, "targetWeight": string, "restSeconds": number, "notes": string }], "edit": null | { "kind": "replace_all", "matchName": string, "stem": string } | { "kind": "add_exercise", "exercise": { "name": string, "muscle": string, "sets": number, "reps": string, "targetWeight": string, "restSeconds": number, "notes": string }, "where": "finisher" } | { "kind": "remove_exercise", "matchName": string } }`;
+
+/* A coach-proposed program edit, checked before the server trusts
+ * it. Anything malformed becomes null — a bad edit must degrade to
+ * conversation, never to a corrupt program. The server runs its own
+ * identical validation; this one keeps coachReply's contract clean. */
+function sanitizeCoachEdit(edit) {
+  if (!edit || typeof edit !== 'object') return null;
+  const str = (v, max) => (typeof v === 'string' && v.trim().length >= 1 && v.length <= max ? v.trim() : null);
+  if (edit.kind === 'replace_all') {
+    const matchName = str(edit.matchName, 30);
+    const stem = str(edit.stem, 40);
+    return matchName && stem ? { kind: 'replace_all', matchName, stem } : null;
+  }
+  if (edit.kind === 'remove_exercise') {
+    const matchName = str(edit.matchName, 30);
+    return matchName ? { kind: 'remove_exercise', matchName } : null;
+  }
+  if (edit.kind === 'add_exercise') {
+    const e = edit.exercise || {};
+    const name = str(e.name, 60);
+    const muscle = str(e.muscle, 30);
+    if (!name || !muscle) return null;
+    return {
+      kind: 'add_exercise', where: 'finisher',
+      exercise: {
+        name, muscle,
+        sets: Number.isInteger(e.sets) ? Math.min(10, Math.max(1, e.sets)) : 1,
+        reps: str(e.reps, 30) || '20 min',
+        targetWeight: str(e.targetWeight, 40) || 'Steady effort',
+        restSeconds: Number.isFinite(e.restSeconds) ? Math.min(600, Math.max(0, e.restSeconds)) : 0,
+        notes: str(e.notes, 300) || '',
+      },
+    };
+  }
+  return null;
+}
 const SUB_SHAPE = `{ "alternatives": [{ "name": string, "muscle": string, "why": string, "sets": number, "reps": string, "cue": string }] }`;
 
 /* The athlete's saved training settings (Settings screen), spelled out
@@ -705,7 +763,15 @@ Build a complete weekly program with exactly ${profile.daysPerWeek} training day
           PROGRAM_SHAPE, AI_GEN_TIMEOUT_MS);
       } catch { /* keep the first draft; the normalizer still enforces the split */ }
     }
-    return { source: 'ai', program: normalizeProgram(program, profile, opts.history || null) };
+    const normalized = normalizeProgram(program, profile, opts.history || null);
+    /* A well-formed JSON response of the WRONG shape (no days
+     * array) used to pass straight through normalizeProgram and
+     * crash installProgram — found by the round-2 stub tests. A bad
+     * model response is a fallback case, never a dead end. */
+    if (!normalized || !Array.isArray(normalized.days) || !normalized.days.length) {
+      return { source: 'fallback', program: templateProgram(profile, opts.history || null) };
+    }
+    return { source: 'ai', program: normalized };
   } catch {
     /* A slow or failing model must never dead-end the athlete's tap:
      * the built-in generator (seeded from their logged history) is
@@ -756,6 +822,7 @@ async function coachReply(input) {
       reply: 'The AI coach isn\'t connected in this copy of the app yet — it needs a model key on the server, and until then I can\'t actually coach, swap exercises, or adjust your day. Your message is saved here. Everything else — your program, logging, and the rest timer — works without it.',
       actionType: 'none',
       updatedExercises: [],
+      edit: null,
     };
   }
   const { profile, program, target, targetDesc, recentDoneText, convoText, historyDigestText } = input;
@@ -771,12 +838,23 @@ CONVERSATION SO FAR
 ${convoText}
 
 RULES
-- If the athlete only asks a question (why an exercise, how progression works, form, etc.), answer it and set actionType "none" with an empty updatedExercises list.
-- If they report soreness, pain, or an injury, OR missing equipment, OR ask to swap/replace something in the next workout: set actionType "adjust_today" (or "substitute" for a straight exercise swap) and return the FULL updated exercise list for the next workout in updatedExercises — same session length, sensible replacements that respect their equipment and limitations, loads adjusted down where soreness/injury calls for it. In reply, say plainly what you changed and why, and note the change only takes effect when they tap Apply.
+- If the athlete only asks a question (why an exercise, how progression works, form, etc.), answer it and set actionType "none" with an empty updatedExercises list and edit null.
+- PROGRAM EDITS — if they ask to change the program itself, everywhere and from now on, the app applies it immediately (no Apply tap). Return the structured edit and set actionType "none" with an empty updatedExercises list:
+  - Remove/replace a whole class of exercises across the whole program (e.g. "remove all barbell exercises and replace them with smith machine exercises", "no more dumbbell work — use cables"): edit { "kind": "replace_all", "matchName": the equipment word in the current exercise names, lower case (e.g. "barbell"), "stem": the replacement name stem (e.g. "Smith Machine") }. "Barbell Bench Press" becomes "Smith Machine Bench Press" — sets, reps, and target weights carry over.
+  - Remove a class of exercises without a replacement: edit { "kind": "remove_exercise", "matchName": "barbell" }.
+  - Add the same thing to every workout (e.g. "add 20 minutes on the treadmill at 10 incline"): edit { "kind": "add_exercise", "where": "finisher", "exercise": { "name": "Treadmill", "muscle": "Cardio", "sets": 1, "reps": "20 min", "targetWeight": "Incline 10", "restSeconds": 0, "notes": "Finisher — 20 minutes at incline 10." } }.
+  In reply for a program edit: confirm briefly what you asked the app to do, in their words — the app itself appends the exact factual result (how many exercises/days/workouts changed) under your message, so never invent counts or claim a change the edit does not cover.
+- If they report soreness, pain, or an injury, OR missing equipment, OR ask to swap/replace something in the next workout only: set actionType "adjust_today" (or "substitute" for a straight exercise swap), edit null, and return the FULL updated exercise list for the next workout in updatedExercises — same session length, sensible replacements that respect their equipment and limitations, loads adjusted down where soreness/injury calls for it. In reply, say plainly what you changed and why, and note the change only takes effect when they tap Apply.
 - Never diagnose an injury. If pain sounds serious (sharp, joint, radiating, numbness), tell them to stop and see a professional, and still offer the gentler adjusted session.
 - For updatedExercises entries use fields: name, muscle, sets (number), reps (string), targetWeight (string), restSeconds (number), notes (short cue).`;
   const result = await completeJson(prompt, COACH_SHAPE);
-  return { source: 'ai', ...result };
+  return {
+    source: 'ai',
+    reply: typeof result.reply === 'string' ? result.reply : '',
+    actionType: ['none', 'adjust_today', 'substitute'].includes(result.actionType) ? result.actionType : 'none',
+    updatedExercises: Array.isArray(result.updatedExercises) ? result.updatedExercises : [],
+    edit: sanitizeCoachEdit(result.edit),
+  };
 }
 
 async function substitutions(input) {
@@ -788,4 +866,4 @@ Give exactly 3 alternatives that hit the same muscles, only use their equipment,
   return { source: 'ai', alternatives: result.alternatives || [] };
 }
 
-module.exports = { aiStatus, generateProgram, adaptNextSession, coachReply, substitutions, LIBRARY, progressedTargetFor, splitDayPlan };
+module.exports = { aiStatus, generateProgram, adaptNextSession, coachReply, substitutions, LIBRARY, EXTRA_LIBRARY, progressedTargetFor, splitDayPlan, sanitizeCoachEdit };

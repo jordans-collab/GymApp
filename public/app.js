@@ -52,6 +52,7 @@ const api = {
   applyCoachSuggestion: (messageId) => api.call('/api/coach/apply', { method: 'POST', body: { messageId } }),
   getSubstitutions: (a) => api.call('/api/substitutions', { method: 'POST', body: a }),
   replaceExercise: (a) => api.call('/api/replace-exercise', { method: 'POST', body: a }),
+  getExercises: () => api.call('/api/exercises'),
   resetAll: () => api.call('/api/reset', { method: 'POST', body: {} }),
   logout: () => api.call('/api/auth/logout', { method: 'POST', body: {} }),
 };
@@ -396,6 +397,94 @@ function showSubSheet(workout, exercise, onDone) {
   document.body.append(overlay);
 }
 
+/* ================= Exercise picker (quick edits) ================= */
+let exerciseLibraryCache = null;
+async function loadExerciseLibrary() {
+  if (!exerciseLibraryCache) {
+    const d = await api.getExercises();
+    exerciseLibraryCache = d.exercises || [];
+  }
+  return exerciseLibraryCache;
+}
+
+/* A searchable sheet over the exercise library (generation library +
+ * Smith-machine/cardio extras). Used by the Today screen's quick
+ * edits: swap this exercise, add an exercise. */
+function showExercisePicker({ heading, onPick }) {
+  let query = '';
+  let lib = null;
+  let loadErr = '';
+  const overlay = h('div', { class: 'overlay' });
+  function close() { overlay.remove(); }
+  overlay.addEventListener('click', (e) => { if (e.target === overlay) close(); });
+
+  const listBox = h('div', { class: 'stack3', style: 'margin-top:12px' });
+  function drawList() {
+    listBox.replaceChildren();
+    if (loadErr) { listBox.append(h('p', { class: 'err-text', role: 'alert' }, loadErr)); return; }
+    if (!lib) { listBox.append(h('p', { class: 'dim' }, 'Loading the library…')); return; }
+    const q = query.trim().toLowerCase();
+    const hits = lib.filter(e => !q || e.name.toLowerCase().includes(q) || e.muscle.toLowerCase().includes(q));
+    if (!hits.length) { listBox.append(h('p', { class: 'dim' }, 'No exercises match that search.')); return; }
+    const muscles = [...new Set(hits.map(e => e.muscle))].sort();
+    for (const m of muscles) {
+      listBox.append(h('p', { class: 'dim', style: 'font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.05em;margin-top:8px' }, m));
+      for (const e of hits.filter(x => x.muscle === m)) {
+        listBox.append(h('button', {
+          type: 'button', class: 'upcoming-btn',
+          onclick: () => { close(); onPick(e); },
+        },
+          h('span', {},
+            h('span', { class: 't' }, e.name),
+            h('span', { class: 's' }, `${e.sets} × ${e.reps}`)),
+          h('span', { class: 'arrow', 'aria-hidden': 'true' }, '+')));
+      }
+    }
+  }
+
+  const sheet = h('div', { class: 'sheet', role: 'dialog', 'aria-label': heading },
+    h('div', { class: 'row-between' },
+      h('div', {},
+        h('p', { style: 'font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.1em;color:var(--accent);margin:0' }, 'Exercise library'),
+        h('h3', { class: 'h-ex', style: 'margin-top:4px' }, heading)),
+      h('button', { type: 'button', class: 'close', 'aria-label': 'Close exercise picker', onclick: close }, '✕')),
+    h('input', {
+      class: 'input', placeholder: 'Search exercises…', style: 'margin-top:12px',
+      'aria-label': 'Search exercises',
+      oninput: (e) => { query = e.target.value; drawList(); },
+    }),
+    listBox);
+  overlay.append(sheet);
+  drawList();
+  document.body.append(overlay);
+  loadExerciseLibrary()
+    .then((loaded) => { lib = loaded; drawList(); })
+    .catch((e) => { loadErr = `Couldn't load the library — ${e.message}`; drawList(); });
+}
+
+/* Logged-shape entries built from a library pick. A swap keeps the
+ * old exercise's set count and per-set target weights (the same
+ * contract as the server-side replace), with the new exercise's rep
+ * scheme; an add uses the library's own scheme. */
+function loggedFromLibrary(entry, setCount) {
+  const n = Math.max(1, setCount || entry.sets || 3);
+  return {
+    name: entry.name, muscle: entry.muscle, notes: entry.cue || '', restSeconds: entry.restSeconds ?? 60,
+    sets: Array.from({ length: n }, () => ({
+      reps: entry.reps,
+      targetWeight: entry.muscle === 'Cardio' ? 'Steady effort' : 'RPE 7',
+      actualReps: null, actualWeight: null, done: false,
+    })),
+  };
+}
+function swappedEntry(old, entry) {
+  const base = loggedFromLibrary(entry, (old.sets || []).length);
+  base.restSeconds = old.restSeconds ?? base.restSeconds;
+  base.notes = entry.cue || `Substitute for ${old.name}`;
+  base.sets = base.sets.map((s, i) => ({ ...s, targetWeight: old.sets?.[i]?.targetWeight ?? s.targetWeight }));
+  return base;
+}
+
 /* ================= Workout session ================= */
 function sessionView(workout, onFinished) {
   const container = h('div', {});
@@ -404,6 +493,15 @@ function sessionView(workout, onFinished) {
   let saveTimer = null;
   let dirty = false;
   const isActive = workout.status === 'active';
+  /* Quick edits (job: direct editing of the workout of the day) —
+   * swap / add / remove exercises, edit set targets inline, add a
+   * cardio finisher. Every change rides the same debounced persist
+   * as set logging, so it is server-saved and survives a reload. */
+  let editing = false;
+  let cardioOpen = false;
+  let cardioMins = '20';
+  let cardioIncline = '10';
+  let cardioSpeed = '';
 
   function persist(next) {
     exs = next;
@@ -415,6 +513,107 @@ function sessionView(workout, onFinished) {
     }, 600);
   }
 
+  function patchExercise(ei, nextEx) {
+    persist(exs.map((ex, i) => (i === ei ? nextEx : ex)));
+    draw();
+  }
+  function buildCardioEntry() {
+    const mins = Math.min(180, Math.max(1, parseInt(cardioMins, 10) || 20));
+    const bits = [];
+    let target = 'Steady effort';
+    const inc = parseInt(cardioIncline, 10);
+    if (cardioIncline !== '' && Number.isFinite(inc)) { target = `Incline ${inc}`; bits.push(`incline ${inc}`); }
+    const spd = parseFloat(cardioSpeed);
+    if (cardioSpeed !== '' && Number.isFinite(spd)) {
+      target = target === 'Steady effort' ? `${spd} mph` : `${target} · ${spd} mph`;
+      bits.push(`${spd} mph`);
+    }
+    return {
+      name: 'Treadmill', muscle: 'Cardio', restSeconds: 0,
+      notes: `Finisher — ${mins} minutes${bits.length ? ` at ${bits.join(', ')}` : ''}.`,
+      sets: [{ reps: `${mins} min`, targetWeight: target, actualReps: null, actualWeight: null, done: false }],
+    };
+  }
+
+  function editSection(ex, ei) {
+    const setRows = ex.sets.map((s, si) => h('div', { class: 'set-row' },
+      h('span', { class: 'set-num tnum' }, si + 1),
+      h('input', {
+        type: 'text', class: 'set-input', 'aria-label': `${ex.name} set ${si + 1} target weight`,
+        value: s.targetWeight ?? '', placeholder: 'Weight / effort',
+        onchange: (e) => patchExercise(ei, { ...ex, sets: ex.sets.map((x, j) => (j === si ? { ...x, targetWeight: e.target.value } : x)) }),
+      }),
+      h('input', {
+        type: 'text', class: 'set-input', 'aria-label': `${ex.name} set ${si + 1} target reps`,
+        value: s.reps ?? '', placeholder: 'Reps',
+        onchange: (e) => patchExercise(ei, { ...ex, sets: ex.sets.map((x, j) => (j === si ? { ...x, reps: e.target.value } : x)) }),
+      }),
+      h('button', {
+        type: 'button', class: 'done-btn', 'aria-label': `Remove set ${si + 1} of ${ex.name}`,
+        disabled: ex.sets.length <= 1,
+        onclick: () => patchExercise(ei, { ...ex, sets: ex.sets.filter((_, j) => j !== si) }),
+      }, '×')));
+    return h('section', { class: 'card' },
+      h('div', { class: 'row-between' },
+        h('div', {},
+          h('h3', { class: 'h-ex' }, ex.name),
+          h('p', { class: 'dim', style: 'font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;margin-top:2px' }, `${ex.muscle} · rest ${ex.restSeconds}s`)),
+        h('div', { class: 'row' },
+          h('button', {
+            type: 'button', class: 'btn-swap', 'aria-label': `Swap ${ex.name} for another exercise`,
+            onclick: () => showExercisePicker({ heading: `Swap ${ex.name}`, onPick: (entry) => patchExercise(ei, swappedEntry(ex, entry)) }),
+          }, 'Swap ⇄'),
+          h('button', {
+            type: 'button', class: 'btn-swap', 'aria-label': `Remove ${ex.name} from this workout`,
+            onclick: () => { persist(exs.filter((_, i) => i !== ei)); draw(); },
+          }, 'Remove'))),
+      h('div', { style: 'margin-top:12px;display:flex;flex-direction:column;gap:8px' },
+        h('div', { class: 'set-head' }, h('span', {}, 'Set'), h('span', {}, 'Target weight'), h('span', {}, 'Reps'), h('span', {})),
+        ...setRows),
+      h('button', {
+        type: 'button', class: 'btn-ghost', style: 'margin-top:8px',
+        onclick: () => {
+          const last = ex.sets[ex.sets.length - 1] || { reps: '8-12', targetWeight: 'RPE 7' };
+          patchExercise(ei, { ...ex, sets: [...ex.sets, { reps: last.reps, targetWeight: last.targetWeight, actualReps: null, actualWeight: null, done: false }] });
+        },
+      }, '+ Add set'));
+  }
+
+  function addSection() {
+    const kids = [
+      h('div', { class: 'row' },
+        h('button', {
+          type: 'button', class: 'btn-mid',
+          onclick: () => showExercisePicker({ heading: 'Add an exercise', onPick: (entry) => { persist([...exs, loggedFromLibrary(entry)]); draw(); } }),
+        }, '+ Add exercise'),
+        h('button', {
+          type: 'button', class: 'btn-mid',
+          onclick: () => { cardioOpen = !cardioOpen; draw(); },
+        }, cardioOpen ? 'Close cardio' : '+ Cardio finisher')),
+    ];
+    if (cardioOpen) {
+      const field = (label, val, set, attrs = {}) => h('label', { style: 'flex:1;min-width:90px' },
+        h('span', { class: 'dim', style: 'font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:0.05em' }, label),
+        h('input', { class: 'input', style: 'margin-top:4px', value: val, oninput: (e) => set(e.target.value), ...attrs }));
+      kids.push(h('div', { style: 'margin-top:12px' },
+        h('div', { class: 'row', style: 'align-items:flex-end' },
+          field('Minutes', cardioMins, (v) => { cardioMins = v; }, { type: 'number', inputmode: 'numeric', min: '1', max: '180' }),
+          field('Incline', cardioIncline, (v) => { cardioIncline = v; }, { type: 'number', inputmode: 'numeric', min: '0', max: '40' }),
+          field('Speed (mph)', cardioSpeed, (v) => { cardioSpeed = v; }, { type: 'number', inputmode: 'decimal', step: '0.1' })),
+        h('button', {
+          type: 'button', class: 'btn-mid', style: 'margin-top:10px',
+          onclick: () => {
+            const entry = buildCardioEntry();
+            const idx = exs.findIndex(e => e.name.toLowerCase() === 'treadmill');
+            cardioOpen = false;
+            if (idx >= 0) patchExercise(idx, entry);
+            else { persist([...exs, entry]); draw(); }
+          },
+        }, 'Add treadmill finisher')));
+    }
+    return h('section', { class: 'card' }, ...kids);
+  }
+
   function draw() {
     container.replaceChildren();
     if (workout.aiNote) {
@@ -422,8 +621,16 @@ function sessionView(workout, onFinished) {
         h('p', {}, 'AI adjusted this session'),
         h('p', {}, workout.aiNote)));
     }
+    container.append(h('div', { class: 'row-between', style: 'margin:12px 0' },
+      h('p', { class: 'dim', style: 'font-size:13px;padding-right:12px' },
+        editing ? 'Quick edits save automatically and apply to this workout. For program-wide changes, ask your coach.' : ''),
+      h('button', {
+        type: 'button', class: 'btn-swap', 'aria-pressed': editing,
+        onclick: () => { editing = !editing; draw(); },
+      }, editing ? 'Done editing' : 'Edit workout')));
     const list = h('div', { class: 'stack3', style: 'margin-top:0' });
     exs.forEach((ex, ei) => {
+      if (editing) { list.append(editSection(ex, ei)); return; }
       const sec = h('section', { class: 'card' },
         h('div', { class: 'row-between' },
           h('div', {},
@@ -467,6 +674,7 @@ function sessionView(workout, onFinished) {
           `Target: ${ex.sets[0]?.reps ?? ''} reps @ ${ex.sets[0]?.targetWeight ?? ''} per set`));
       list.append(sec);
     });
+    if (editing) list.append(addSection());
     container.append(list);
 
     let done = 0, total = 0;
@@ -1060,6 +1268,12 @@ function historyTab(data) {
   frag.append(
     h('p', { class: 'kicker' }, 'Logbook'),
     h('h1', { class: 'h1' }, 'History'));
+
+  if (data.historyHint && data.historyHint.claimedByOther) {
+    frag.append(h('div', { class: 'note-box', style: 'margin-top:16px' },
+      h('p', {}, 'Your history is on a different account'),
+      h('p', {}, `${data.historyHint.claimedWorkouts} logged sessions — including your imported Gravl history — live on the account that first signed up and claimed them. This account hasn't logged a workout yet, so there's nothing to show here. Sign out (top right) and sign in with that username, and your full history is right there.`)));
+  }
 
   if (completed.length) {
     const dates = completed.map(w => w.completedAt || w.createdAt).filter(Boolean).sort();

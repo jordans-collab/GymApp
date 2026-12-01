@@ -210,3 +210,99 @@ test ran on throwaway accounts in temp DATA_DIRs.
   timing proofs run against a local stub Meta endpoint. The
   user-facing guarantee (deadline + instant fallback) holds
   regardless of provider speed; re-time once after deploy.
+
+## 2026-12-01 (late evening) — Round 2: coach edits that apply, history scope, quick edits
+
+Jordan, using the app live at the gym, reported: (1) "remove all
+barbell exercise and replace them with smith machine exercise" —
+nothing changed; (2) "add 20 minutes on the treadmill at 10
+incline" — nothing changed; (3) "the workout history is gone";
+(4) "it also needs quick edits for the workout of the day".
+
+### Root causes found
+- Coach edits (1+2): /api/coach/send never mutated anything. It
+  stored a *suggestion* behind a separate Apply tap, for exactly ONE
+  workout; the program template (structureJson) was never edited, so
+  future weeks cloned the old lifts back. The AI library contained
+  zero Smith-machine and zero cardio entries, so the model had
+  nothing to swap to. Coach output was used raw, unvalidated.
+- Apply data loss: /api/coach/apply rebuilt the active workout via
+  toLogged(...), wiping sets already logged in that session.
+- History (3): data is strictly per account. Bootstrap/History read
+  the signed-in account's own store; the Gravl import belongs to the
+  first account that claimed it. Live probe of /api/auth/status:
+  { hasAccounts: true, gravlClaimed: true } — the pool WAS claimed.
+  Round 1 had already caught Jordan's in-app-browser context
+  returning program: null (a different/fresh account context). So:
+  history intact server-side under the claim account; a second
+  account context shows an empty History with no explanation.
+  Proven with the real CSV on a throwaway volume (below).
+- Adjacent crash found by the new stub tests: a well-formed model
+  JSON of the wrong shape passed through normalizeProgram and
+  crashed installProgram (gen.days undefined), killing the server
+  during onboarding.
+
+### Fixes
+- Coach edit engine (server.js): detectCoachEdit() deterministically
+  parses the common phrasings (equipment swap A→B, add <device> for
+  N minutes [at incline/speed], remove equipment/exercise) and
+  applyProgramEdit() executes against the active program's
+  structureJson AND every planned/active workout of that program.
+  Completed/skipped workouts are never touched. Renames are
+  mechanical (equipment word swapped in the name) so sets, reps,
+  targets and logged actuals ride along; adds are idempotent. The
+  coach's reply gains a factual server-written summary ("Swapped N
+  barbell exercises for Smith Machine versions across D program days
+  and W upcoming workouts. Completed history is untouched.").
+  A model-supplied structured `edit` (new COACH_SHAPE field,
+  sanitizeCoachEdit in ai.js) is honored as a second source; an
+  executed edit supersedes the legacy one-workout suggestion from
+  the same reply.
+- ai.js: EXTRA_LIBRARY — 8 Smith Machine lifts + Treadmill /
+  Stationary Bike / Rowing Machine / Stair Climber — served to the
+  quick-edit picker via GET /api/exercises, deliberately kept out of
+  the generation library so program building is unchanged.
+- /api/coach/apply now preserves logged sets for exercises that
+  survive an adjustment.
+- POST /api/admin/coach-edit — Merlin's door: IMPORT_SECRET-gated
+  (or the claim owner's session), same routing as the data imports,
+  body { edit } or { message }. Applies Jordan's standing edits to
+  his real program server-side once he says go; NOT run against his
+  data in this round.
+- History scope: bootstrap now returns historyHint when this account
+  has zero completed workouts but the Gravl claim owner's store
+  holds them (count only, no content); the History tab explains the
+  data lives on the first account and to sign in with that username.
+  Signup (when accounts exist) warns a new account starts empty.
+- generateProgram: a normalized program with no usable days array
+  now falls back to the template instead of crashing onboarding.
+- Quick edits (public/app.js sessionView): "Edit workout" mode on
+  the Today/live screen — per-exercise Swap (searchable library
+  picker sheet), Remove, per-set target reps/weight inputs, +/−
+  sets, "+ Add exercise" (picker), "+ Cardio finisher" form
+  (minutes / incline / speed → Treadmill entry; re-adding updates
+  the existing one). All changes ride the existing debounced
+  persist (POST /api/workouts/:id/update) — server-saved, survive
+  reload, no AI round-trip.
+
+### Proof (tests/round2-verify.mjs, 48 checks, ALL GREEN; npm test 191/191; fix-verify 33/33)
+- History: real CSV boot-seeded → claim owner sees 75 completed
+  sessions across 7 month groups (May–Nov 2026); a second account
+  sees 0 + historyHint { claimedByOther, claimedWorkouts: 75 };
+  owner unaffected. The IMPORT_SECRET re-import path also proven on
+  a fresh volume (401 without the secret; 75 sessions / 106 PRs
+  with it; next signup claims them).
+- Coach acceptance (fallback engine, Jordan's exact words):
+  barbell→Smith rewrites template + scheduled workouts, sets/reps
+  carried over, a completed barbell workout stays verbatim; the
+  treadmill message appends Treadmill 20 min / Incline 10 to every
+  program day and scheduled workout, and re-asking is a no-op.
+  Admin door: 401 without the secret; with it, the same edits apply
+  (round-trip smith→barbell + structured remove both verified).
+- Stub model: a model-supplied structured edit executes; apply
+  preserves a logged set (done, 8 @ 185) through an adjustment;
+  /api/exercises serves Smith + cardio; a hand quick-edit persists
+  across a re-read.
+- All testing on throwaway DATA_DIRs/accounts. Jordan's live data
+  was not touched; the only live call was a read-only
+  GET /api/auth/status.

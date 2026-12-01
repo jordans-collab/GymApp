@@ -720,8 +720,27 @@ app.post('/api/auth/delete-account', requireAuth, (req, res) => {
 
 /* ---------- app routes (the Space's actions, 1:1) ----------------------- */
 app.get('/api/bootstrap', requireAuth, (req, res) => {
-  const data = bootstrap(loadStore(req.userKey));
+  const store = loadStore(req.userKey);
+  const data = bootstrap(store);
   data.username = req.userName;
+  /* The empty-History trap: training data is strictly per account,
+   * and the imported Gravl history belongs to whichever account
+   * claimed it. If THIS account has never completed a workout but
+   * the claim owner's store holds the history, the History tab says
+   * so (a count, never content) instead of a bare "nothing logged
+   * yet" — the data exists; the athlete is signed in as someone
+   * else. Diagnosis Dec 1: the live status endpoint confirms the
+   * Gravl data was claimed (gravlClaimed: true), and Jordan's
+   * in-app-browser context had already once returned an empty
+   * program — a different account's store, not missing data. */
+  data.historyHint = null;
+  if (!store.workouts.some(w => w.status === 'completed')) {
+    const claimedBy = loadUsers().meta.gravlClaimedBy;
+    if (claimedBy && claimedBy !== req.userKey) {
+      const n = loadStore(claimedBy).workouts.filter(w => w.status === 'completed').length;
+      if (n > 0) data.historyHint = { claimedByOther: true, claimedWorkouts: n };
+    }
+  }
   res.json(data);
 });
 
@@ -1005,6 +1024,155 @@ app.delete('/api/workouts/:id', requireAuth, (req, res) => {
   res.json({ ok: true });
 });
 
+/* ---------- coach program edits ---------------------------------------
+ * Plain-language program edits — "remove all barbell exercises and
+ * replace them with smith machine exercises", "add 20 minutes on the
+ * treadmill at 10 incline" — are EXECUTED by the app, not proposed as
+ * a suggestion card the athlete has to notice and tap (the old flow:
+ * coach talked, a suggestion JSON sat on the message, and even a
+ * tapped Apply rewrote exactly one workout while the program
+ * template — and therefore every future week — kept the old lifts).
+ * Two sources produce the same structured edit: the live model's
+ * `edit` field (validated by ai.sanitizeCoachEdit) and the
+ * deterministic parser below, which covers the common phrasings on
+ * any engine, model or not. Either way applyProgramEdit runs: the
+ * active program's template days AND every planned/active workout
+ * instance change together, completed history is never touched, and
+ * the reply reports the applier's own counts — never the model's. */
+const EQUIPMENT_TOKENS = [
+  { re: /smith\s*machine/i, match: 'smith machine', stem: 'Smith Machine' },
+  { re: /barbell/i, match: 'barbell', stem: 'Barbell' },
+  { re: /dumbbell/i, match: 'dumbbell', stem: 'Dumbbell' },
+  { re: /kettlebell/i, match: 'kettlebell', stem: 'Kettlebell' },
+  { re: /cable/i, match: 'cable', stem: 'Cable' },
+  { re: /machine/i, match: 'machine', stem: 'Machine' },
+];
+
+function detectCoachEdit(content) {
+  const lower = String(content || '').toLowerCase();
+  // Add a cardio finisher: an add-verb + a device + a duration.
+  const device = [
+    { re: /treadmill/, name: 'Treadmill' },
+    { re: /stair\s?(master|climber)/, name: 'Stair Climber' },
+    { re: /rowing machine|rower/, name: 'Rowing Machine' },
+    { re: /elliptical/, name: 'Elliptical' },
+    { re: /stationary bike|\bbike\b|cycling/, name: 'Stationary Bike' },
+  ].find(d => d.re.test(lower));
+  const mins = lower.match(/(\d{1,3})\s*(?:min|minute)/);
+  if (/\b(add|include|put|append|finish|throw in|stick)\b/.test(lower) && device && mins) {
+    const minutes = Math.min(180, Math.max(1, parseInt(mins[1], 10)));
+    const inc = lower.match(/incline\s*(?:of|at)?\s*(\d{1,2})/) || lower.match(/(\d{1,2})\s*(?:%|incline)/);
+    const spd = lower.match(/(\d+(?:\.\d+)?)\s*(?:mph|speed)/);
+    const bits = [];
+    let target = 'Steady effort';
+    if (inc) { target = `Incline ${inc[1]}`; bits.push(`incline ${inc[1]}`); }
+    if (spd) { target = target === 'Steady effort' ? `${spd[1]} mph` : `${target} · ${spd[1]} mph`; bits.push(`${spd[1]} mph`); }
+    return {
+      kind: 'add_exercise', where: 'finisher',
+      exercise: {
+        name: device.name, muscle: 'Cardio', sets: 1, reps: `${minutes} min`,
+        targetWeight: target, restSeconds: 0,
+        notes: `Finisher — ${minutes} minutes${bits.length ? ` at ${bits.join(', ')}` : ''}.`,
+      },
+    };
+  }
+  // Replace or remove a whole equipment class.
+  const hits = [];
+  for (const t of EQUIPMENT_TOKENS) {
+    const m = t.re.exec(lower);
+    if (m) hits.push({ ...t, idx: m.index });
+  }
+  const filtered = hits
+    .filter(ht => !(ht.match === 'machine' && hits.some(o => o.match === 'smith machine' && ht.idx > o.idx && ht.idx < o.idx + 14)))
+    .sort((a, b) => a.idx - b.idx);
+  const editVerb = /(remove|replace|swap|change|switch|drop|get rid|no more|instead of)/.test(lower);
+  if (editVerb && filtered.length >= 2 && filtered[0].match !== filtered[filtered.length - 1].match) {
+    return { kind: 'replace_all', matchName: filtered[0].match, stem: filtered[filtered.length - 1].stem };
+  }
+  if (filtered.length === 1 && /(remove|drop|get rid|no more|delete|take out)/.test(lower) && !/\bwith\b|\bfor\b/.test(lower)) {
+    return { kind: 'remove_exercise', matchName: filtered[0].match };
+  }
+  return null;
+}
+
+function renameByStem(name, matchName, stem) {
+  const i = name.toLowerCase().indexOf(matchName);
+  if (i < 0) return null;
+  return (name.slice(0, i) + stem + name.slice(i + matchName.length)).replace(/\s+/g, ' ').trim();
+}
+
+/* One exercise list (planned shape when logged=false, logged shape
+ * when true) with the edit applied. Renames change the name only —
+ * sets, targets, and anything already logged ride along untouched. */
+function editExerciseList(list, edit, logged) {
+  if (edit.kind === 'replace_all') {
+    let changed = 0;
+    const seen = new Set();
+    const out = [];
+    for (const ex of list) {
+      const renamed = renameByStem(String(ex.name || ''), edit.matchName, edit.stem);
+      const nx = renamed ? { ...ex, name: renamed } : ex;
+      const key = String(nx.name || '').toLowerCase();
+      if (seen.has(key)) continue; // a rename landed on an exercise already there — one copy is enough
+      seen.add(key);
+      if (renamed) changed++;
+      out.push(nx);
+    }
+    return { list: out, changed };
+  }
+  if (edit.kind === 'remove_exercise') {
+    const m = edit.matchName.toLowerCase();
+    const out = list.filter(ex => !String(ex.name || '').toLowerCase().includes(m));
+    return { list: out, changed: list.length - out.length };
+  }
+  if (edit.kind === 'add_exercise') {
+    const name = edit.exercise.name.toLowerCase();
+    if (list.some(ex => String(ex.name || '').toLowerCase() === name)) return { list, changed: 0 };
+    const entry = logged ? toLogged([edit.exercise])[0] : { ...edit.exercise };
+    return { list: [...list, entry], changed: 1 };
+  }
+  return { list, changed: 0 };
+}
+
+function applyProgramEdit(store, edit) {
+  const zero = { exercises: 0, days: 0, workouts: 0 };
+  const prog = activeProgram(store);
+  if (!prog) return { applied: false, counts: zero, summary: 'No program exists yet, so there was nothing to edit.' };
+  const days = safeParse(prog.structureJson, []);
+  let total = 0, daysHit = 0;
+  const newDays = days.map(d => {
+    const r = editExerciseList(Array.isArray(d.exercises) ? d.exercises : [], edit, false);
+    if (r.changed) { daysHit++; total += r.changed; }
+    return { ...d, exercises: r.list };
+  });
+  if (daysHit) prog.structureJson = JSON.stringify(newDays);
+  let woHit = 0;
+  for (const w of store.workouts) {
+    if (w.programId !== prog.id || (w.status !== 'planned' && w.status !== 'active')) continue;
+    const r = editExerciseList(safeParse(w.exercisesJson, []), edit, true);
+    if (r.changed) { woHit++; w.exercisesJson = JSON.stringify(r.list); }
+  }
+  const counts = { exercises: total, days: daysHit, workouts: woHit };
+  if (!total && !woHit) {
+    return {
+      applied: false, counts: zero,
+      summary: edit.kind === 'add_exercise'
+        ? `${edit.exercise.name} is already at the end of every workout — nothing to add.`
+        : `No exercises matching "${edit.matchName}" in your program or upcoming workouts — nothing changed.`,
+    };
+  }
+  const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+  let summary;
+  if (edit.kind === 'replace_all') {
+    summary = `Swapped ${plural(total, edit.matchName + ' exercise')} for ${edit.stem} versions across ${plural(daysHit, 'program day')} and ${plural(woHit, 'upcoming workout')}. Completed history is untouched.`;
+  } else if (edit.kind === 'remove_exercise') {
+    summary = `Removed ${plural(total, edit.matchName + ' exercise')} from ${plural(daysHit, 'program day')} and ${plural(woHit, 'upcoming workout')}. Completed history is untouched.`;
+  } else {
+    summary = `Added ${edit.exercise.name} — ${edit.exercise.reps}${edit.exercise.targetWeight && edit.exercise.targetWeight !== 'Steady effort' ? ` · ${edit.exercise.targetWeight}` : ''} — to the end of ${plural(daysHit, 'program day')} and ${plural(woHit, 'upcoming workout')}.`;
+  }
+  return { applied: true, counts, summary };
+}
+
 app.post('/api/coach/send', requireAuth, async (req, res) => {
   const content = (req.body || {}).content;
   if (typeof content !== 'string' || content.length < 1 || content.length > 2000) {
@@ -1040,16 +1208,60 @@ app.post('/api/coach/send', requireAuth, async (req, res) => {
     return res.status(502).json({ error: `coach failed: ${e.message}` });
   }
 
+  /* Program edits execute here — the deterministic parse of the
+   * athlete's own words first (exact for the common phrasings, works
+   * on any engine), the model's structured edit second. An executed
+   * edit supersedes any one-workout suggestion from the same reply:
+   * the suggestion was computed from the pre-edit state and applying
+   * it later would stomp the edit. */
+  const edit = detectCoachEdit(content) || ai.sanitizeCoachEdit(result.edit);
+  const editOutcome = edit ? applyProgramEdit(store, edit) : null;
+
   const suggestion =
-    result.actionType !== 'none' && result.updatedExercises && result.updatedExercises.length && target
+    !editOutcome && result.actionType !== 'none' && result.updatedExercises && result.updatedExercises.length && target
       ? JSON.stringify({ workoutId: target.id, workoutTitle: target.title, exercises: result.updatedExercises, actionType: result.actionType })
       : '';
+  let replyText = result.reply;
+  if (editOutcome) {
+    replyText = result.source === 'ai' && replyText
+      ? `${replyText}\n\n${editOutcome.applied ? '✓' : '—'} ${editOutcome.summary}`
+      : `${editOutcome.applied ? 'Done' : 'Heads up'} — ${editOutcome.summary}`;
+  }
   store.coachMessages.push({
-    id: store.nextId.coachMessage++, role: 'assistant', content: result.reply,
+    id: store.nextId.coachMessage++, role: 'assistant', content: replyText,
     suggestionJson: suggestion, applied: 0, createdAt: new Date().toISOString(),
   });
   saveStore(store);
-  res.json({ ok: true });
+  res.json({ ok: true, edit: editOutcome ? { applied: editOutcome.applied, summary: editOutcome.summary } : null });
+});
+
+/* The exercise library for the Today screen's quick-edit picker:
+ * the generation library plus the Smith-machine/cardio extras. */
+app.get('/api/exercises', requireAuth, (req, res) => {
+  const shape = (e, extra) => ({
+    name: e.name, muscle: e.muscle, sets: e.sets, reps: e.reps,
+    restSeconds: e.restSeconds, cue: e.cue, extra: !!extra,
+  });
+  res.json({ exercises: [...ai.LIBRARY.map(e => shape(e, false)), ...ai.EXTRA_LIBRARY.map(e => shape(e, true))] });
+});
+
+/* Merlin's door for applying a coach-style program edit directly —
+ * the same IMPORT_SECRET gate and the same claim-owner routing as
+ * the data imports, and the same applier the coach uses, so an edit
+ * sent here behaves exactly like one the athlete asked for in chat.
+ * Body: { edit: {...} } or { message: "plain-language request" }.
+ * Completed history is never touched. */
+app.post('/api/admin/coach-edit', (req, res) => {
+  if (!importAllowed(req)) return res.status(401).json({ error: 'not authorized' });
+  const b = req.body || {};
+  const edit = ai.sanitizeCoachEdit(b.edit) || (typeof b.message === 'string' ? detectCoachEdit(b.message) : null);
+  if (!edit) {
+    return res.status(400).json({ error: 'send { edit: { kind: "replace_all" | "add_exercise" | "remove_exercise", ... } } or { message: "plain-language edit request" }' });
+  }
+  const store = loadStore(importOwner(req));
+  const outcome = applyProgramEdit(store, edit);
+  if (outcome.applied) saveStore(store);
+  res.json({ ok: true, ...outcome });
 });
 
 app.post('/api/coach/apply', requireAuth, (req, res) => {
@@ -1060,7 +1272,18 @@ app.post('/api/coach/apply', requireAuth, (req, res) => {
   if (!s.workoutId) return res.status(400).json({ error: 'Suggestion has no target workout.' });
   const w = findWorkout(store, s.workoutId);
   if (!w) return res.status(404).json({ error: 'Workout not found.' });
-  w.exercisesJson = JSON.stringify(toLogged(s.exercises));
+  const previous = safeParse(w.exercisesJson, []);
+  const logged = toLogged(s.exercises);
+  /* Applying a suggestion to the workout in progress must not erase
+   * sets already logged: an exercise that survives the adjustment
+   * keeps its logged sets exactly as they were. */
+  for (const ne of logged) {
+    const old = previous.find(e => e.name === ne.name);
+    if (old && Array.isArray(old.sets) && old.sets.some(x => x.done || x.actualReps != null || x.actualWeight != null)) {
+      ne.sets = old.sets;
+    }
+  }
+  w.exercisesJson = JSON.stringify(logged);
   w.aiNote = 'Adjusted by your AI coach from your conversation.';
   msg.applied = 1;
   saveStore(store);

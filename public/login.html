@@ -64,6 +64,12 @@ function render(mode) {
   c.appendChild(el('label', null, 'Password')); c.appendChild(pw);
 
   if (mode === 'signup') {
+    if (window.__hasAccounts) {
+      const warn = el('p', 'dim', 'Already signed up before? Use Sign in instead — every account has its own separate history, and a brand-new account starts empty.');
+      warn.style.fontSize = '13px';
+      warn.style.marginBottom = '12px';
+      c.appendChild(warn);
+    }
     const pw2 = input('password', 'Type it again', 'new-password');
     c.appendChild(el('label', null, 'Confirm it')); c.appendChild(pw2);
     const btn = el('button', 'login-go', 'Create my account & sign in');
@@ -103,6 +109,7 @@ async function init() {
   const r = await fetch('/api/auth/status');
   const d = await r.json();
   if (d.me) { location.href = '/'; return; }
+  window.__hasAccounts = !!d.hasAccounts;
   render(d.hasAccounts ? 'signin' : 'signup');
 }
 
