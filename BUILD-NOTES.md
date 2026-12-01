@@ -115,3 +115,98 @@ the iOS Add-to-Home-Screen flow itself — the markup/CSS mirror the
 Space (which was phone-audited) and the investing app (which Jordan
 installed the same way), but a human tap-through after deploy is
 still owed.
+
+---
+
+## 2026-12-01 (evening) — Gym fix: slow builds, splits, update loop, "nullnull"
+
+Built + verified LOCALLY by a subagent; NOT pushed (parent pushes from
+the main session). Files changed: ai.js, server.js, public/app.js,
+plus new tests/fix-verify.mjs. Jordan's live data untouched — every
+test ran on throwaway accounts in temp DATA_DIRs.
+
+### Root causes found
+1. "Load failed" + slow builds: generation had NO timeout anywhere
+   (client fetch or server model call). A ~2-minute model call in the
+   iOS webview dies as a fetch TypeError "Load failed", and the UI
+   repeated that raw error. Prompts were also fat: a Gravl-history
+   regenerate prompt measured 25,592 chars (~6,400 tokens) — per-set
+   prose in every digest line plus per-set prose for recent sessions.
+2. "Doesn't know splits": the onboarding questionnaire had NO split
+   question, and POST /api/onboarding replaced the saved profile with
+   only the 6 basic answers — wiping the saved split/schemes/toggles —
+   then generated from the blank form. (Also explains Jordan's
+   screenshot: 60 min shown instead of his saved 45, goal prefill
+   missed on a case difference.)
+3. "Doesn't update the workouts": completing a workout only adapted
+   the NEXT day in line (a Push performance vs Pull exercises = no
+   overlap = no change), and when the week rolled over the new week
+   was cloned from the program's ORIGINAL targets — progression
+   evaporated. The AI adapt path could also hang the Finish button.
+4. "nullnull": Element.replaceChildren()/append() stringify null
+   arguments into literal "null" text. The onboarding screen passes
+   two ternary-nulls (pending note, equipment warning) → "nullnull"
+   exactly under the Build button. Same pattern in Workout Settings,
+   the Program tab header, and the substitution sheet.
+
+### Fixes
+- ai.js: fetchWithTimeout on every model call (generation 110s,
+  other calls 60s, env-tunable AI_GEN_TIMEOUT_MS / AI_CALL_TIMEOUT_MS);
+  max_tokens 4096 on generation-shaped calls. Split plans are now
+  computed deterministically (splitDayPlan): Push/Pull/Legs,
+  Upper/Lower, Full Body, Body Part, the new PPL+Upper/Lower, and
+  Custom (athlete's own day names). When a split is set, the prompt
+  carries a NON-NEGOTIABLE day-structure block, a wrong structure
+  gets one corrective retry, and the result is normalized onto the
+  plan regardless (rename/reorder/fill/drop). Any model error or
+  timeout returns the history-seeded template program — generation
+  never throws for a model failure. adaptNextSession validates model
+  output (must cover >= half the planned lifts) else uses the rules.
+  New progressedTargetFor(): the shared progression rule (+2.5/+5 lb
+  when every set is done at the top of the range; x0.9 when most
+  sets were missed; else last top weight).
+- server.js: split options += 'Push, Pull, Legs, Upper, Lower' and
+  'Custom' (+ splitCustom on the profile). Onboarding MERGES: the
+  form's basics layer over the saved settings; split/schemes/
+  supersets/focus/exclusions survive and drive generation.
+  History digest lines are compact (all 128 exercises kept; per-set
+  prose dropped) and recent sessions render one line per exercise
+  (3 sessions) — regenerate prompt 25,592 -> 16,610 chars (-35%).
+  Week rollover + program install now seed every exercise's target
+  weights from actual logged history via progressedTargetFor
+  (imports stay verbatim).
+- public/app.js: api.call has a 150s deadline (coach 100s) and
+  human errors ("could not reach the app — check your connection…"
+  / "that took too long — the coach may be busy…") instead of the
+  raw "Load failed". els() null-filter guards every multi-child
+  append/replaceChildren (kills "nullnull" app-wide). Onboarding
+  asks Training split (chips incl. PPL+Upper/Lower and Custom with
+  a day-names field), prefills from saved settings (goal matched
+  case-insensitively — Jordan's 45 min now shows), and its pending
+  copy honestly says a build can take up to a minute. Settings uses
+  the same split list/labels and saves splitCustom.
+
+### Proof (tests/fix-verify.mjs, 33 checks, ALL GREEN; npm test 191/191 green)
+- Splits (fallback + stub AI): PPL/3d -> [Push, Pull, Legs];
+  Upper/Lower/4d -> [Upper A, Lower A, Upper B, Lower B];
+  PPL+UL/5d -> [Push, Pull, Legs, Upper A, Lower A]; Custom ->
+  the athlete's own day names verbatim. A stub model returning
+  wrong titles gets corrected by retry, and normalized onto the
+  split even when it never complies.
+- Settings loop: save Settings (Upper/Lower, sets [4], supersets,
+  focus Back) -> program rebuilds on Upper/Lower; re-run the
+  questionnaire with basics only -> split/schemes/focus all survive
+  and the new program still follows them.
+- Update loop: week-1 Push bench starts at the generic "RPE 7" cue;
+  log 4x8 @ 95 lb (top of range, all sets done), finish the week ->
+  week-2 Push bench target = 97.5 lb. Log only 1 of 4 sets @ 95 ->
+  week-2 target = 85.5 lb.
+- Timing: stub model at 1.2s -> onboarding round trip 2,412ms.
+  Hanging model (30s) with a 3s server deadline -> onboarding
+  returns 200 in 3,013ms with an honestly-sourced fallback program
+  that still honors the split. Build can no longer dead-end.
+- Caveat: no AI keys exist in the build VM (and its proxy blocks
+  api.meta.ai), so live Meta timing was not measurable here — the
+  timing proofs run against a local stub Meta endpoint. The
+  user-facing guarantee (deadline + instant fallback) holds
+  regardless of provider speed; re-time once after deploy.

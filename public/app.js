@@ -11,11 +11,30 @@ const $app = document.getElementById('app');
 
 const api = {
   async call(path, opts = {}) {
-    const r = await fetch(path, {
-      headers: { 'Content-Type': 'application/json' },
-      ...opts,
-      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
-    });
+    /* Every call gets a deadline and a human error. Without one, a
+     * slow generation died inside the webview as a bare TypeError
+     * ("Load failed" on iOS) and the UI parroted it at the athlete.
+     * The deadline sits above the server's own model budget, so a
+     * server answer — real or fallback — almost always lands first. */
+    const { timeoutMs = 150000, ...fetchOpts } = opts;
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), timeoutMs);
+    let r;
+    try {
+      r = await fetch(path, {
+        headers: { 'Content-Type': 'application/json' },
+        ...fetchOpts,
+        body: fetchOpts.body !== undefined ? JSON.stringify(fetchOpts.body) : undefined,
+        signal: ctl.signal,
+      });
+    } catch (e) {
+      if (e && e.name === 'AbortError') {
+        throw new Error('that took too long — the coach may be busy. Your answers are still on this screen; try again in a moment');
+      }
+      throw new Error('could not reach the app — check your connection and try again');
+    } finally {
+      clearTimeout(timer);
+    }
     if (r.status === 401) { location.href = '/login'; throw new Error('not signed in'); }
     const d = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(d.error || `request failed (${r.status})`);
@@ -29,7 +48,7 @@ const api = {
   updateWorkout: (id, exercisesJson) => api.call(`/api/workouts/${id}/update`, { method: 'POST', body: { exercisesJson } }),
   completeWorkout: (id, durationSec) => api.call(`/api/workouts/${id}/complete`, { method: 'POST', body: { durationSec } }),
   skipWorkout: (id) => api.call(`/api/workouts/${id}/skip`, { method: 'POST', body: {} }),
-  coachSend: (content) => api.call('/api/coach/send', { method: 'POST', body: { content } }),
+  coachSend: (content) => api.call('/api/coach/send', { method: 'POST', body: { content }, timeoutMs: 100000 }),
   applyCoachSuggestion: (messageId) => api.call('/api/coach/apply', { method: 'POST', body: { messageId } }),
   getSubstitutions: (a) => api.call('/api/substitutions', { method: 'POST', body: a }),
   replaceExercise: (a) => api.call('/api/replace-exercise', { method: 'POST', body: a }),
@@ -58,6 +77,14 @@ function h(tag, attrs, ...children) {
 }
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+/* Node-list sanitizer for append/replaceChildren: those DOM methods
+ * stringify non-Node arguments, so a conditional `null` child became
+ * the literal text "null" on screen (the "nullnull" under the Build
+ * button). h() skips nulls itself; raw append/replaceChildren calls
+ * must filter through this first. */
+function els(...args) {
+  return args.filter(c => c !== null && c !== undefined && c !== false);
 }
 
 /* ---------- shared shapes (from App.tsx) ---------- */
@@ -161,16 +188,28 @@ async function refresh() {
 const GOALS = ['Build muscle', 'Get stronger', 'Lose fat', 'General fitness', 'Sports performance'];
 const LEVELS = ['Beginner — under a year', 'Intermediate — 1–3 years', 'Advanced — 3+ years'];
 const EQUIP = ['Barbell & rack', 'Dumbbells', 'Kettlebells', 'Cable machine', 'Machines', 'Bench', 'Pull-up bar', 'Resistance bands', 'Bodyweight only'];
+/* The split values the server understands (SPLIT_OPTIONS there), with
+ * the labels a person would use. One list for onboarding + Settings. */
+const SPLIT_VALUES = ['Auto', 'Push, Pull, Legs', 'Upper, Lower', 'Full Body', 'Body Part Split', 'Push, Pull, Legs, Upper, Lower', 'Custom'];
+function splitLabel(s) {
+  if (s === 'Auto') return 'Auto — coach picks';
+  if (s === 'Body Part Split') return 'Bro split';
+  if (s === 'Push, Pull, Legs, Upper, Lower') return 'Push/Pull/Legs + Upper/Lower';
+  if (s === 'Custom') return 'Custom — my own days';
+  return s.replace(/, /g, '/');
+}
 
 function renderOnboarding(root) {
   const pre = state.data && state.data.profile;
   const ob = {
-    goal: (pre && GOALS.includes(pre.goal)) ? pre.goal : GOALS[0],
+    goal: (pre && GOALS.find(g => g.toLowerCase() === String(pre.goal).toLowerCase())) || GOALS[0],
     experience: (pre && LEVELS.includes(pre.experience)) ? pre.experience : LEVELS[1],
     days: pre ? pre.daysPerWeek : 3,
     equip: pre && pre.equipment.length ? [...pre.equipment] : ['Barbell & rack', 'Dumbbells', 'Bench'],
     limitations: pre ? pre.limitations : '',
     minutes: pre ? pre.sessionMinutes : 60,
+    split: (pre && SPLIT_VALUES.includes(pre.split)) ? pre.split : 'Auto',
+    splitCustom: pre ? (pre.splitCustom || '') : '',
     error: '',
     pending: false,
   };
@@ -189,6 +228,7 @@ function renderOnboarding(root) {
           await api.completeOnboarding({
             goal: ob.goal, experience: ob.experience, daysPerWeek: ob.days,
             equipment: ob.equip, limitations: ob.limitations, sessionMinutes: ob.minutes,
+            split: ob.split, splitCustom: ob.split === 'Custom' ? ob.splitCustom : '',
           });
           state.editProfile = false;
           await refresh();
@@ -200,7 +240,7 @@ function renderOnboarding(root) {
       },
     }, ob.pending ? 'Building your program…' : 'Build my program');
 
-    root.replaceChildren(
+    root.replaceChildren(...els(
       h('p', { class: 'kicker' }, 'AI-built program'),
       h('h1', { class: 'h1', html: 'Tell the coach<br>about you.' }),
       h('p', { class: 'dim', style: 'margin-top:12px' },
@@ -209,6 +249,17 @@ function renderOnboarding(root) {
         GOALS.map(g => chip(ob.goal === g, g, () => { ob.goal = g; draw(); })))),
       section('Experience', h('div', { class: 'chip-row' },
         LEVELS.map(l => chip(ob.experience === l, l, () => { ob.experience = l; draw(); })))),
+      section('Training split', h('div', { class: 'chip-row' },
+        SPLIT_VALUES.map(s => chip(ob.split === s, splitLabel(s), () => { ob.split = s; draw(); })))),
+      ob.split === 'Custom' ? h('section', { class: 'section' },
+        h('label', { class: 'h-sec', for: 'split-custom' }, 'Your days, in order'),
+        h('p', { class: 'dim', style: 'font-size:14px' }, 'Name your training days separated by commas — the coach builds exactly these, in this order.'),
+        h('input', {
+          id: 'split-custom', class: 'input', style: 'margin-top:8px',
+          placeholder: 'e.g. Push, Pull, Legs, Arms, Conditioning',
+          value: ob.splitCustom,
+          oninput: (e) => { ob.splitCustom = e.target.value; },
+        })) : null,
       section('Days per week', h('div', { class: 'chip-row' },
         [2, 3, 4, 5, 6].map(d => h('button', {
           type: 'button', class: `day-btn${ob.days === d ? ' day-btn-on' : ''}`,
@@ -237,10 +288,10 @@ function renderOnboarding(root) {
       ob.error ? h('p', { class: 'err-box', role: 'alert' }, ob.error) : null,
       buildBtn,
       ob.pending ? h('p', { class: 'dim', style: 'text-align:center;font-size:14px;margin-top:12px' },
-        'The AI is writing your split, picking exercises, and setting starting weights. This takes a few seconds.') : null,
+        'The AI is writing your split, picking exercises, and setting starting weights. This can take up to a minute — keep the app open on this screen.') : null,
       ob.equip.length === 0 ? h('p', { style: 'text-align:center;font-size:14px;margin-top:12px;color:var(--hot)' },
         'Pick at least one equipment option so the AI knows what you can train with.') : null,
-    );
+    ));
   }
   draw();
 }
@@ -297,7 +348,7 @@ function showSubSheet(workout, exercise, onDone) {
         h('button', { type: 'button', class: 'close', 'aria-label': 'Close substitution panel', onclick: close }, '✕')));
 
     if (!alts) {
-      sheet.append(
+      sheet.append(...els(
         h('p', { class: 'dim', style: 'margin-top:12px;font-size:14px' }, "What's the problem?"),
         h('div', { class: 'chip-row' }, REASONS.map(r => h('button', {
           type: 'button', class: `chip${reason === r ? ' chip-on' : ''}`, 'aria-pressed': reason === r,
@@ -314,7 +365,7 @@ function showSubSheet(workout, exercise, onDone) {
             } catch (e) { error = `Couldn't reach the AI coach — ${e.message}`; }
             asking = false; draw();
           },
-        }, asking ? 'Asking the AI…' : 'Get substitutes'));
+        }, asking ? 'Asking the AI…' : 'Get substitutes')));
     } else {
       const list = h('div', { class: 'stack3' });
       for (const a of alts) {
@@ -548,7 +599,7 @@ function coachView(messages) {
 }
 
 /* ================= Settings ================= */
-const SPLITS_UI = ['Auto', 'Push, Pull, Legs', 'Upper, Lower', 'Full Body', 'Body Part Split'];
+const SPLITS_UI = SPLIT_VALUES;
 const VARIETY_UI = ['Consistent', 'Balanced', 'Varied'];
 const REP_STYLES_UI = ['Standard', 'To failure', 'Tempo'];
 const DELOADS_UI = ['None', 'Every 4 weeks', 'Every 6 weeks', 'Every 8 weeks'];
@@ -561,6 +612,7 @@ function workoutSettingsSection(data) {
   const pre = data.profile || {};
   const f = {
     split: SPLITS_UI.includes(pre.split) ? pre.split : 'Auto',
+    splitCustom: pre.splitCustom || '',
     goal: GOALS.includes(pre.goal) ? pre.goal : GOALS[0],
     experience: LEVELS.includes(pre.experience) ? pre.experience : LEVELS[1],
     variety: VARIETY_UI.includes(pre.variety) ? pre.variety : 'Consistent',
@@ -624,7 +676,7 @@ function workoutSettingsSection(data) {
           const d = await api.saveProfile({
             goal: f.goal, experience: f.experience, daysPerWeek: f.days,
             equipment: f.equip, limitations: f.limitations, sessionMinutes: f.minutes,
-            split: f.split, variety: f.variety, setsOptions, repRanges,
+            split: f.split, splitCustom: f.split === 'Custom' ? f.splitCustom : '', variety: f.variety, setsOptions, repRanges,
             repStyle: f.repStyle, deload: f.deload,
             focusedMuscles: f.focused, excludedMuscles: f.excluded,
             warmup: f.warmup, stretching: f.stretching, supersets: f.supersets,
@@ -642,7 +694,7 @@ function workoutSettingsSection(data) {
       },
     }, f.pending ? 'Saving…' : 'Save settings');
 
-    root.replaceChildren(
+    root.replaceChildren(...els(
       h('h2', { class: 'h-sec', style: 'margin-top:32px' }, 'Workout Settings'),
       h('p', { class: 'dim', style: 'font-size:14px;margin-top:4px' }, 'Your account, and the answers your coach builds your program from.'),
       state.settingsFlash ? h('div', { class: 'flash', role: 'status', style: 'margin-top:16px' },
@@ -659,7 +711,16 @@ function workoutSettingsSection(data) {
           onclick: async () => { try { await api.logout(); } catch { /* session gone either way */ } location.href = '/login'; },
         }, 'Sign out')),
       section('Split', h('div', { class: 'chip-row' },
-        SPLITS_UI.map(s => chip(f.split === s, s === 'Auto' ? 'Auto — coach picks' : s, () => { f.split = s; draw(); })))),
+        SPLITS_UI.map(s => chip(f.split === s, splitLabel(s), () => { f.split = s; draw(); })))),
+      f.split === 'Custom' ? h('section', { class: 'section' },
+        h('label', { class: 'h-sec', for: 'split-custom-set' }, 'Your days, in order'),
+        h('p', { class: 'dim', style: 'font-size:14px' }, 'Your training days separated by commas — programs build exactly these, in this order.'),
+        h('input', {
+          id: 'split-custom-set', class: 'input', style: 'margin-top:8px',
+          placeholder: 'e.g. Push, Pull, Legs, Arms, Conditioning',
+          value: f.splitCustom,
+          oninput: (e) => { f.splitCustom = e.target.value; },
+        })) : null,
       section('Your goal', h('div', { class: 'chip-row' },
         GOALS.map(g => chip(f.goal === g, g, () => { f.goal = g; draw(); })))),
       section('Experience', h('div', { class: 'chip-row' },
@@ -739,7 +800,7 @@ function workoutSettingsSection(data) {
       saveBtn,
       h('p', { class: 'dim', style: 'text-align:center;font-size:14px;margin-top:12px' },
         'Saving rebuilds your planned week to match — completed history and PRs are never touched.'),
-    );
+    ));
   }
   draw();
   return root;
@@ -876,7 +937,7 @@ function programTab(data) {
   const p = data.program;
   const prof = data.profile;
   const frag = h('div', {});
-  frag.append(
+  frag.append(...els(
     h('p', { class: 'kicker' }, 'Your AI program'),
     h('h1', { class: 'h1' }, p.name),
     p.source === 'import'
@@ -897,7 +958,7 @@ function programTab(data) {
       h('div', { class: 'cell' }, h('p', { class: 'k' }, 'Schedule'), h('p', { class: 'v' }, `${prof.daysPerWeek} days · ${prof.sessionMinutes} min`)),
       h('div', { class: 'cell' }, h('p', { class: 'k' }, 'Equipment'), h('p', { class: 'v' }, prof.equipment.join(', ') || 'Full gym'))),
     prof.limitations ? h('p', { class: 'card-sm', style: 'margin-top:8px;font-size:14px' },
-      h('span', { style: 'font-weight:700' }, 'Programming around: '), prof.limitations) : null);
+      h('span', { style: 'font-weight:700' }, 'Programming around: '), prof.limitations) : null));
 
   let days = [];
   try { days = JSON.parse(p.structureJson); } catch { /* handled below */ }

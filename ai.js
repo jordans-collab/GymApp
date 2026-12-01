@@ -55,6 +55,28 @@ const OPENAI_API_KEY = process.env.OPENAI_API_KEY || '';
 const AI_MODEL = process.env.AI_MODEL || '';
 const META_MODEL_API_BASE = (process.env.META_MODEL_API_BASE || 'https://api.meta.ai/v1').replace(/\/+$/, '');
 
+/* Hard deadlines on model calls. A program build that outlives the
+ * phone webview's patience dies as a network error ("Load failed" on
+ * iOS) no matter how healthy the server is — so generation gets a
+ * generous but real budget, and every other call a tighter one. When
+ * a deadline is hit the caller falls back to the built-in rules
+ * instead of failing the athlete's tap. Env-tunable for tests. */
+const AI_GEN_TIMEOUT_MS = Number(process.env.AI_GEN_TIMEOUT_MS) || 110000;
+const AI_CALL_TIMEOUT_MS = Number(process.env.AI_CALL_TIMEOUT_MS) || 60000;
+
+async function fetchWithTimeout(url, opts, timeoutMs) {
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...opts, signal: ctl.signal });
+  } catch (e) {
+    if (e && e.name === 'AbortError') throw new Error(`model call timed out after ${Math.round(timeoutMs / 1000)}s`);
+    throw e;
+  } finally {
+    clearTimeout(t);
+  }
+}
+
 /* Provider order: Meta (Muse Wonder) first — it is the brain the owner
  * chose for every app — then Anthropic, then OpenAI, then no key at all
  * and the honest fallback below takes over. */
@@ -94,12 +116,12 @@ function extractJson(text) {
   throw new Error('model did not return valid JSON');
 }
 
-async function completeJson(prompt, shapeHint) {
+async function completeJson(prompt, shapeHint, timeoutMs = AI_CALL_TIMEOUT_MS) {
   const p = provider();
   if (!p) throw new Error('no AI provider configured');
   const full = `${prompt}\n\nRespond with a single JSON object only — no prose, no markdown fences. Shape:\n${shapeHint}`;
   if (p.name === 'anthropic') {
-    const r = await fetch('https://api.anthropic.com/v1/messages', {
+    const r = await fetchWithTimeout('https://api.anthropic.com/v1/messages', {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
@@ -111,7 +133,7 @@ async function completeJson(prompt, shapeHint) {
         max_tokens: 4096,
         messages: [{ role: 'user', content: full }],
       }),
-    });
+    }, timeoutMs);
     if (!r.ok) throw new Error(`anthropic API ${r.status}: ${(await r.text()).slice(0, 200)}`);
     const d = await r.json();
     const text = (d.content || []).filter(b => b.type === 'text').map(b => b.text).join('');
@@ -123,17 +145,20 @@ async function completeJson(prompt, shapeHint) {
   const url = isMeta ? `${META_MODEL_API_BASE}/chat/completions` : 'https://api.openai.com/v1/chat/completions';
   const body = {
     model: p.model,
+    /* Bound the output: a full program is ~2-3k tokens; an unbounded
+     * generation is where the multi-minute builds came from. */
+    max_tokens: 4096,
     messages: [{ role: 'user', content: full }],
   };
   /* OpenAI takes an explicit JSON mode; the Meta surface answers the
    * same prompt instruction without it, and extractJson tolerates
    * fences either way — so only OpenAI gets the extra field. */
   if (!isMeta) body.response_format = { type: 'json_object' };
-  const r = await fetch(url, {
+  const r = await fetchWithTimeout(url, {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${isMeta ? MODEL_API_KEY : OPENAI_API_KEY}` },
     body: JSON.stringify(body),
-  });
+  }, timeoutMs);
   if (!r.ok) throw new Error(`${p.name} API ${r.status}: ${(await r.text()).slice(0, 200)}`);
   const d = await r.json();
   return extractJson(d.choices && d.choices[0] && d.choices[0].message.content);
@@ -309,7 +334,26 @@ const DAY_POOLS = {
   arms: { title: 'Arms', focus: 'Biceps · Triceps', muscles: ['Biceps', 'Triceps', 'Biceps', 'Triceps'] },
 };
 
-function splitDays(split, n) {
+/* Map one athlete-named custom day to a template pool by keyword.
+ * Alternates (upper/lower/full) rotate so a repeated day type doesn't
+ * clone the same session twice in a week. */
+function customPoolKey(title, counts) {
+  const t = String(title || '').toLowerCase();
+  const alt = (a, b) => { counts[a] = (counts[a] || 0) + 1; return counts[a] % 2 ? a : b; };
+  if (/push/.test(t)) return 'push';
+  if (/pull/.test(t)) return 'pull';
+  if (/chest/.test(t)) return 'chest';
+  if (/back/.test(t)) return 'back';
+  if (/arm/.test(t)) return 'arms';
+  if (/shoulder|delt/.test(t)) return 'shoulders';
+  if (/upper/.test(t)) return alt('upperA', 'upperB');
+  if (/lower/.test(t)) return alt('lowerA', 'lowerB');
+  if (/leg/.test(t)) return 'legs';
+  if (/full/.test(t)) return alt('fullA', 'fullB');
+  return alt('fullA', 'fullB');
+}
+
+function splitDays(split, n, profile) {
   const seq = (keys) => keys.slice(0, n).map((k, i) => ({ ...DAY_POOLS[k], label: `Day ${i + 1}` }));
   switch (split) {
     case 'Push, Pull, Legs': {
@@ -325,6 +369,21 @@ function splitDays(split, n) {
       return seq(['push', 'pull', 'legs', 'push', 'pull', 'legs'])
         .map((d, i) => ({ ...d, title: `${d.title} ${i < 3 ? 'A' : 'B'}` }));
     }
+    case 'Push, Pull, Legs, Upper, Lower': {
+      const base = ['push', 'pull', 'legs', 'upperA', 'lowerA'];
+      return Array.from({ length: n }, (_, i) => base[i % base.length])
+        .map((k, i) => ({ ...DAY_POOLS[k], label: `Day ${i + 1}`, ...(i >= base.length ? { title: `${DAY_POOLS[k].title} B` } : {}) }));
+    }
+    case 'Custom': {
+      const titles = String((profile && profile.splitCustom) || '')
+        .split(',').map(s => s.trim()).filter(Boolean).slice(0, 7);
+      if (!titles.length) return (SPLITS[n] || SPLITS[3]).map(d => ({ ...d }));
+      const counts = {};
+      return titles.slice(0, n).map((title, i) => {
+        const pool = DAY_POOLS[customPoolKey(title, counts)];
+        return { label: `Day ${i + 1}`, title, focus: pool.focus, muscles: pool.muscles };
+      });
+    }
     case 'Upper, Lower':
       return seq(['upperA', 'lowerA', 'upperB', 'lowerB', 'upperA', 'lowerB']);
     case 'Full Body':
@@ -334,6 +393,56 @@ function splitDays(split, n) {
     default:
       return (SPLITS[n] || SPLITS[3]).map(d => ({ ...d }));
   }
+}
+
+/* The exact day structure a chosen split demands, or null for 'Auto'
+ * (coach's choice). Single source of truth: the fallback generator
+ * builds from it, the model prompt orders it, and the normalizer
+ * enforces it on whatever the model returns. */
+function splitDayPlan(profile) {
+  if (!profile || !profile.split || profile.split === 'Auto') return null;
+  const n = Math.min(6, Math.max(2, profile.daysPerWeek || 3));
+  return splitDays(profile.split, n, profile).map(d => ({ label: d.label, title: d.title, focus: d.focus }));
+}
+
+function normTitle(s) {
+  return String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+function structureMatches(program, plan) {
+  if (!program || !Array.isArray(program.days) || program.days.length !== plan.length) return false;
+  const used = new Set();
+  return plan.every(want => {
+    const idx = program.days.findIndex((d, i) => !used.has(i) && normTitle(d.title) === normTitle(want.title));
+    if (idx < 0) return false;
+    used.add(idx);
+    return true;
+  });
+}
+
+/* Force a model-built program onto the athlete's chosen split: days
+ * are matched to the plan by title (reordered as needed), renamed to
+ * the plan's exact label/title/focus, missing days filled from the
+ * built-in template, extras dropped. Exercises survive untouched —
+ * only the structure is non-negotiable. */
+function normalizeProgram(program, profile, history) {
+  const plan = splitDayPlan(profile);
+  if (!plan || !program || !Array.isArray(program.days)) return program;
+  const remaining = program.days.slice();
+  let template = null;
+  const days = plan.map(want => {
+    let idx = remaining.findIndex(d => normTitle(d.title) === normTitle(want.title));
+    if (idx < 0) idx = remaining.findIndex(d => normTitle(d.title).includes(normTitle(want.title)) || normTitle(want.title).includes(normTitle(d.title)));
+    if (idx < 0) idx = remaining.length ? 0 : -1;
+    if (idx < 0) {
+      if (!template) template = templateProgram(profile, history || null);
+      const fill = template.days.find(d => normTitle(d.title) === normTitle(want.title)) || template.days[0];
+      return { label: want.label, title: want.title, focus: want.focus, exercises: fill ? fill.exercises : [] };
+    }
+    const day = remaining.splice(idx, 1)[0];
+    return { ...day, label: want.label, title: want.title, focus: want.focus };
+  });
+  return { ...program, days, weeklySplit: plan.map(d => d.title).join(' · ') };
 }
 
 const WARMUP_ENTRY = {
@@ -363,7 +472,7 @@ function templateProgram(profile, history = null) {
   const focused = profile.focusedMuscles || [];
   const excluded = profile.excludedMuscles || [];
   const rotate = profile.variety === 'Varied' ? null : profile.variety === 'Balanced' ? 1 : 0;
-  const days = splitDays(profile.split, daysWanted).map((d, di) => {
+  const days = splitDays(profile.split, daysWanted, profile).map((d, di) => {
     // Focused muscles pick first (their slots are guaranteed before the
     // cap) and lead the session order; excluded muscles never appear.
     const ordered = [...d.muscles.filter(m => focused.includes(m)), ...d.muscles.filter(m => !focused.includes(m))];
@@ -466,6 +575,32 @@ function ruleAdaptation({ completedWorkout, perfText, nextPlanned }) {
   return { explanation, changes, nextExercises };
 }
 
+/* The progression rule as a pure function of one exercise's last
+ * logged performance — the same bump/ease/hold math ruleAdaptation
+ * applies. The server uses it to seed every newly built week's
+ * target weights from actuals, so a completed workout changes the
+ * NEXT time that day comes around (not just the next day in line).
+ * Returns a "NNN lb" string, or null when there is no usable
+ * history for the exercise. */
+function progressedTargetFor(ex, hist) {
+  if (!hist || !(hist.lastTopWeight > 0)) return null;
+  const w = hist.lastTopWeight;
+  const lastSets = Array.isArray(hist.lastSets) ? hist.lastSets : [];
+  const total = Number.isInteger(hist.lastTotalSets) ? hist.lastTotalSets : lastSets.length;
+  const done = Number.isInteger(hist.lastDoneSets) ? hist.lastDoneSets : lastSets.length;
+  const minReps = typeof hist.lastMinReps === 'number'
+    ? hist.lastMinReps
+    : (lastSets.length ? Math.min(...lastSets.map(s => (typeof s.reps === 'number' ? s.reps : 0))) : null);
+  const top = repTop(ex && ex.reps);
+  if (total > 0 && done === total && top !== null && minReps !== null && minReps >= top) {
+    return `${Math.round((w + (w >= 100 ? 5 : 2.5)) * 10) / 10} lb`;
+  }
+  if (total > 0 && done < Math.ceil(total / 2)) {
+    return `${Math.round(w * 0.9 * 10) / 10} lb`;
+  }
+  return `${w} lb`;
+}
+
 /* ---------- fallback: library substitutions ---------- */
 
 function librarySubstitutions({ exerciseName, muscle, equipment, limitations, excludedMuscles }) {
@@ -504,8 +639,11 @@ function settingsBlock(profile) {
     profile.dropsets ? 'make the final set of the last exercise each day a dropset and say so in the notes' : '',
     profile.warmupSets ? 'note 2 ramp-up warm-up sets before the first work set of the first lift each day' : '',
   ].filter(Boolean).join('; ');
+  const splitLine = profile.split === 'Custom'
+    ? `Custom — the athlete's own split, days in this order: ${profile.splitCustom || 'not specified'}`
+    : profile.split && profile.split !== 'Auto' ? profile.split : "coach's choice — pick the split that fits the days per week";
   return [
-    `- Split: ${profile.split && profile.split !== 'Auto' ? profile.split : "coach's choice — pick the split that fits the days per week"}`,
+    `- Split: ${splitLine}`,
     `- Variety: ${profile.variety || 'Consistent'} (Consistent = repeat the same proven exercises week to week; Varied = rotate exercises more)`,
     `- Sets per exercise: ${sets ? `use only these set counts: ${sets}` : "coach's choice"}`,
     `- Rep ranges: ${reps ? `use only these ranges: ${reps}` : "coach's choice"}`,
@@ -520,7 +658,13 @@ function settingsBlock(profile) {
 async function generateProgram(profile, opts = {}) {
   if (!provider()) return { source: 'fallback', program: templateProgram(profile, opts.history || null) };
   const steer = opts.steer ? `\n- Athlete's request for this rebuild: ${opts.steer}` : '';
-  const history = opts.historyText ? `\n\nLOGGED PERFORMANCE — the most recent sessions in detail, then the athlete's FULL per-exercise history (every exercise ever logged: last performance + best ever) and PR list. Set starting target weights from the athlete's actual last performance on each exercise, not generic numbers.\n${opts.historyText}` : '';
+  const history = opts.historyText ? `\n\nLOGGED PERFORMANCE — the most recent sessions in brief, then the athlete's per-exercise history (last performance + best ever) and PR list. Set starting target weights from the athlete's actual last performance on each exercise, not generic numbers.\n${opts.historyText}` : '';
+  /* When the athlete picked a split, the day structure is not the
+   * model's to invent: exact titles, exact order, stated up front. */
+  const plan = splitDayPlan(profile);
+  const structure = plan
+    ? `\n\nDAY STRUCTURE — NON-NEGOTIABLE. The athlete chose this split. Build exactly ${plan.length} days with exactly these titles, in this order:\n${plan.map((d, i) => `${i + 1}. "${d.title}" — ${d.focus}`).join('\n')}\nProgram each day ONLY for its named focus. weeklySplit must read exactly: "${plan.map(d => d.title).join(' · ')}".`
+    : '';
   const prompt = opts.regenerate
     ? `You are an expert strength coach rebuilding a training program.
 
@@ -533,7 +677,7 @@ ATHLETE
 - Session length: about ${profile.sessionMinutes} minutes${steer}${history}
 
 TRAINING SETTINGS — honor all of these:
-${settingsBlock(profile)}
+${settingsBlock(profile)}${structure}
 
 Build exactly ${profile.daysPerWeek} days, 4-7 exercises each, using only the available equipment and respecting limitations. Use the logged performance to set realistic starting target weights/efforts. Explain in the rationale what changed versus a generic program and why.`
     : `You are an expert strength coach building a training program for one person.
@@ -547,11 +691,27 @@ ONBOARDING
 - Session length available: about ${profile.sessionMinutes} minutes
 
 TRAINING SETTINGS — honor all of these:
-${settingsBlock(profile)}${history}
+${settingsBlock(profile)}${history}${structure}
 
 Build a complete weekly program with exactly ${profile.daysPerWeek} training days. For each day give 4-7 exercises that only use the available equipment and respect every limitation. Sets should be 2-5 per exercise. Reps as a range like "8-10" or a single scheme like "5". Target weights: give a concrete starting suggestion the lifter can act on (a weight if the equipment implies one, otherwise an effort cue like "RPE 7 — leaves 3 reps in reserve"). Rest seconds 45-180 based on the lift. Notes: one short form cue per exercise. The rationale must briefly explain why this split and exercise selection fits THIS goal, experience, equipment, and limitations.`;
-  const program = await completeJson(prompt, PROGRAM_SHAPE);
-  return { source: 'ai', program };
+  try {
+    let program = await completeJson(prompt, PROGRAM_SHAPE, AI_GEN_TIMEOUT_MS);
+    if (plan && !structureMatches(program, plan)) {
+      /* One corrective retry with the structure spelled out again —
+       * then the normalizer enforces it regardless. */
+      try {
+        program = await completeJson(
+          `${prompt}\n\nIMPORTANT CORRECTION: a previous draft ignored the required day structure. The days MUST be exactly these, in this order: ${plan.map(d => `"${d.title}"`).join(', ')}. Rebuild the full program with exactly those day titles.`,
+          PROGRAM_SHAPE, AI_GEN_TIMEOUT_MS);
+      } catch { /* keep the first draft; the normalizer still enforces the split */ }
+    }
+    return { source: 'ai', program: normalizeProgram(program, profile, opts.history || null) };
+  } catch {
+    /* A slow or failing model must never dead-end the athlete's tap:
+     * the built-in generator (seeded from their logged history) is
+     * instant and honestly labeled, in its rationale and its source. */
+    return { source: 'fallback', program: templateProgram(profile, opts.history || null) };
+  }
 }
 
 async function adaptNextSession(input) {
@@ -568,8 +728,25 @@ NEXT SESSION AS CURRENTLY PLANNED — "${nextWorkout.title}" (${nextWorkout.focu
 ${nextPlanned.map(e => `${e.name}: ${e.sets} sets × ${e.reps} @ ${e.targetWeight}, rest ${e.restSeconds}s — ${e.notes}`).join('\n')}
 
 Adapt the next session: if the athlete beat targets (all sets done at/above target reps), progress the related lifts sensibly (small weight jump or extra reps). If they missed targets or skipped sets, hold or slightly reduce and say so plainly — no guilt-tripping. Keep the same session structure and exercise count unless a miss clearly calls for a swap; respect the limitations. Return the FULL updated exercise list for the next session, plus a short honest explanation and the per-exercise changes with reasons.`;
-  const adaptation = await completeJson(prompt, ADAPT_SHAPE);
-  return { source: 'ai', adaptation };
+  try {
+    const adaptation = await completeJson(prompt, ADAPT_SHAPE, AI_CALL_TIMEOUT_MS);
+    /* A model answer that drops or replaces most of the planned
+     * session is worse than the rules — validate before trusting it:
+     * the full list must come back, covering at least half of the
+     * planned exercises by name. */
+    const plannedNames = new Set((nextPlanned || []).map(e => e.name));
+    const list = adaptation && Array.isArray(adaptation.nextExercises) ? adaptation.nextExercises : [];
+    const covered = list.filter(e => plannedNames.has(e.name)).length;
+    if (!list.length || covered < Math.ceil(plannedNames.size / 2)) {
+      return { source: 'fallback', adaptation: ruleAdaptation(input) };
+    }
+    return { source: 'ai', adaptation };
+  } catch {
+    /* Timeout or provider error: the progression rules still adapt
+     * the session, so finishing a workout never hangs or loses the
+     * update because the model was slow. */
+    return { source: 'fallback', adaptation: ruleAdaptation(input) };
+  }
 }
 
 async function coachReply(input) {
@@ -611,4 +788,4 @@ Give exactly 3 alternatives that hit the same muscles, only use their equipment,
   return { source: 'ai', alternatives: result.alternatives || [] };
 }
 
-module.exports = { aiStatus, generateProgram, adaptNextSession, coachReply, substitutions, LIBRARY };
+module.exports = { aiStatus, generateProgram, adaptNextSession, coachReply, substitutions, LIBRARY, progressedTargetFor, splitDayPlan };

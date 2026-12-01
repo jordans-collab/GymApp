@@ -115,7 +115,7 @@ if (!fs.existsSync(SESSIONS_FILE)) writeJson(SESSIONS_FILE, {});
  * coach's context — there are no decorative settings. effectiveProfile
  * merges a stored profile with the defaults so older profiles (and the
  * machine-derived Gravl one) always present the full field set. */
-const SPLIT_OPTIONS = ['Auto', 'Push, Pull, Legs', 'Upper, Lower', 'Full Body', 'Body Part Split'];
+const SPLIT_OPTIONS = ['Auto', 'Push, Pull, Legs', 'Upper, Lower', 'Full Body', 'Body Part Split', 'Push, Pull, Legs, Upper, Lower', 'Custom'];
 const VARIETY_OPTIONS = ['Consistent', 'Balanced', 'Varied'];
 const REP_STYLE_OPTIONS = ['Standard', 'To failure', 'Tempo'];
 const DELOAD_OPTIONS = ['None', 'Every 4 weeks', 'Every 6 weeks', 'Every 8 weeks'];
@@ -149,6 +149,7 @@ function effectiveProfile(p) {
     limitations: p.limitations || '',
     sessionMinutes: Number.isInteger(p.sessionMinutes) ? p.sessionMinutes : 60,
     split: SPLIT_OPTIONS.includes(p.split) ? p.split : 'Auto',
+    splitCustom: typeof p.splitCustom === 'string' ? p.splitCustom.slice(0, 160) : '',
     variety: VARIETY_OPTIONS.includes(p.variety) ? p.variety : 'Consistent',
     setsOptions: cleanSetsOptions(p.setsOptions) || [],
     repRanges: cleanRepRanges(p.repRanges) || [],
@@ -279,12 +280,29 @@ function toLogged(planned) {
   }));
 }
 
-function createWeekWorkouts(store, programId, gen, startOffset) {
+function createWeekWorkouts(store, programId, gen, startOffset, opts = {}) {
+  /* The update loop, made structural: when a week is built on top of
+   * logged history (program installs, and the fresh week cloned when
+   * the current one runs out), every exercise the athlete has
+   * performed before starts from what they actually did last time —
+   * progressed by the same bump/ease/hold rule the adaptation uses —
+   * instead of the program's original targets. Without this, a
+   * completed workout only ever nudged the NEXT day in line and the
+   * progression evaporated when the week rolled over. Imports pass
+   * no flag: their week is the athlete's real rotation, verbatim. */
+  const hist = opts.seedFromHistory ? computeExerciseHistory(store) : null;
   const n = gen.days.length;
   const ids = [];
   for (let i = 0; i < n; i++) {
     const day = gen.days[i];
     const offset = startOffset + (n <= 1 ? i * 2 : Math.round((i * 6) / Math.max(1, n - 1)));
+    const logged = toLogged(day.exercises);
+    if (hist) {
+      for (const ex of logged) {
+        const target = ai.progressedTargetFor({ reps: ex.sets[0] ? ex.sets[0].reps : '' }, hist[ex.name]);
+        if (target) for (const s of ex.sets) s.targetWeight = target;
+      }
+    }
     const w = {
       id: store.nextId.workout++,
       programId,
@@ -292,7 +310,7 @@ function createWeekWorkouts(store, programId, gen, startOffset) {
       focus: day.focus,
       dayLabel: day.label,
       status: 'planned',
-      exercisesJson: JSON.stringify(toLogged(day.exercises)),
+      exercisesJson: JSON.stringify(logged),
       aiNote: '',
       scheduledFor: datePlus(offset),
       durationSec: null,
@@ -348,7 +366,8 @@ function computeExerciseHistory(store) {
   for (const w of done) {
     const date = String(w.completedAt || w.createdAt || '').slice(0, 10);
     for (const ex of safeParse(w.exercisesJson, [])) {
-      const sets = (ex.sets ?? []).filter(s => s.done);
+      const allSets = ex.sets ?? [];
+      const sets = allSets.filter(s => s.done);
       if (!sets.length) continue;
       const top = sets.reduce((m, s) => Math.max(m, s.actualWeight || 0), 0);
       const e = out[ex.name] || (out[ex.name] = { sessions: 0, lastDate: '', lastTopWeight: 0, lastSets: [], maxWeight: 0 });
@@ -358,6 +377,13 @@ function computeExerciseHistory(store) {
         e.lastDate = date;
         e.lastTopWeight = top;
         e.lastSets = sets.map(s => ({ reps: s.actualReps, weight: s.actualWeight, setType: s.setType }));
+        // What the progression rule needs to judge the last session:
+        // how many sets existed, how many were done, and the lowest
+        // rep count among the done sets.
+        const reps = sets.map(s => s.actualReps).filter(v => typeof v === 'number');
+        e.lastTotalSets = allSets.length;
+        e.lastDoneSets = sets.length;
+        e.lastMinReps = reps.length ? Math.min(...reps) : null;
       }
     }
   }
@@ -367,27 +393,46 @@ function computeExerciseHistory(store) {
   return out;
 }
 
-/* One line per exercise ever logged: sessions, last performance (date,
- * top weight, the actual sets), best ever. Newest first. */
+/* One line per exercise ever logged: sessions, last performance
+ * (date, top weight), best ever. Newest first. The line used to
+ * spell out every set of the last session ("sets: 8 @ 225, 8 @ 230,
+ * …") — that detail, plus per-set prose for the recent sessions,
+ * is what bloated generation prompts to ~26k chars and fed the
+ * multi-minute builds. The compact line keeps EVERY exercise in
+ * the digest (the coach answers "what did I bench last time" from
+ * it, and generation seeds starting weights from it) at roughly
+ * half the characters. */
 function exerciseDigestText(store) {
   const hist = computeExerciseHistory(store);
   const rows = Object.entries(hist)
     .filter(([, e]) => e && e.sessions > 0)
     .sort((a, b) => String(b[1].lastDate || '').localeCompare(String(a[1].lastDate || '')));
   if (!rows.length) return '';
-  return rows.map(([name, e]) => {
-    const sets = (e.lastSets || []).map(s => `${s.reps ?? '?'} @ ${s.weight ?? '?'} lb`).join(', ');
-    return `${name} — ${e.sessions} session${e.sessions === 1 ? '' : 's'} · last ${e.lastDate || '?'}: top ${e.lastTopWeight || 0} lb${sets ? ` (sets: ${sets})` : ''} · best ever ${e.maxWeight || 0} lb`;
-  }).join('\n');
+  return rows.map(([name, e]) =>
+    `${name} — ${e.sessions} session${e.sessions === 1 ? '' : 's'} · last ${e.lastDate || '?'}: top ${e.lastTopWeight || 0} lb · best ever ${e.maxWeight || 0} lb`
+  ).join('\n');
+}
+
+/* A completed session in one breath per exercise — sets done/total
+ * and the top weight. The per-set prose this replaces ran to
+ * thousands of characters per session in the generation prompt. */
+function compactSessionText(w) {
+  const per = safeParse(w.exercisesJson, []).map(ex => {
+    const sets = ex.sets ?? [];
+    const done = sets.filter(s => s.done);
+    const top = done.reduce((m, s) => Math.max(m, s.actualWeight || 0), 0);
+    return `${ex.name} ${done.length}/${sets.length} sets${top ? `, top ${top} lb` : ''}`;
+  }).join('; ');
+  return `${w.title} (${String(w.completedAt || '').slice(0, 10)}): ${per}`;
 }
 
 /* The history context handed to program generation: the most recent
- * sessions in full set-level detail, then the FULL per-exercise
- * digest (every exercise ever logged), then the PR list. */
+ * sessions in brief, then the per-exercise digest (capped), then the
+ * PR list. */
 function historyContextText(store) {
-  const recent = store.workouts.filter(w => w.status === 'completed').slice(-4).reverse();
+  const recent = store.workouts.filter(w => w.status === 'completed').slice(-3).reverse();
   const parts = [recent.length
-    ? recent.map(w => `${w.title} — ${perfSummary(w)}`).join('\n\n')
+    ? recent.map(compactSessionText).join('\n')
     : 'No completed workouts yet.'];
   const digest = exerciseDigestText(store);
   if (digest) parts.push(`FULL PER-EXERCISE HISTORY (every exercise ever logged — last performance and best ever):\n${digest}`);
@@ -686,7 +731,9 @@ function validOnboarding(b) {
     && Number.isInteger(b.daysPerWeek) && b.daysPerWeek >= 1 && b.daysPerWeek <= 7
     && Array.isArray(b.equipment)
     && typeof b.limitations === 'string'
-    && Number.isInteger(b.sessionMinutes) && b.sessionMinutes >= 20 && b.sessionMinutes <= 180;
+    && Number.isInteger(b.sessionMinutes) && b.sessionMinutes >= 20 && b.sessionMinutes <= 180
+    && (b.split === undefined || SPLIT_OPTIONS.includes(b.split))
+    && (b.splitCustom === undefined || typeof b.splitCustom === 'string');
 }
 
 async function installProgram(store, gen, source) {
@@ -700,25 +747,51 @@ async function installProgram(store, gen, source) {
     createdAt: new Date().toISOString(),
   };
   store.programs.push(prog);
-  createWeekWorkouts(store, prog.id, gen, 0);
+  createWeekWorkouts(store, prog.id, gen, 0, { seedFromHistory: true });
   return prog;
 }
 
 app.post('/api/onboarding', requireAuth, async (req, res) => {
   const args = req.body || {};
   if (!validOnboarding(args)) return res.status(400).json({ error: 'onboarding answers are incomplete or out of range' });
+  const store0 = loadStore(req.userKey);
+  /* The questionnaire covers the basics plus the split. Everything
+   * else the athlete already saved in Workout Settings — split
+   * detail, set/rep schemes, focused/excluded muscles, toggles —
+   * carries INTO generation and INTO the saved profile. The old
+   * handler replaced the profile with the six basic fields, so an
+   * existing user who re-ran this form silently lost their split
+   * and every saved setting, and the rebuild ignored all of it. */
+  const prev = store0.profile ? effectiveProfile(store0.profile) : null;
+  const genProfile = {
+    ...(prev || {}),
+    goal: args.goal, experience: args.experience, daysPerWeek: args.daysPerWeek,
+    equipment: args.equipment, limitations: args.limitations, sessionMinutes: args.sessionMinutes,
+    split: args.split !== undefined ? args.split : (prev ? prev.split : 'Auto'),
+    splitCustom: typeof args.splitCustom === 'string' ? args.splitCustom.slice(0, 160) : (prev ? prev.splitCustom : ''),
+  };
   let gen;
   try {
-    gen = await ai.generateProgram(args, generationHistory(loadStore(req.userKey)));
+    gen = await ai.generateProgram(genProfile, generationHistory(store0));
   } catch (e) {
     return res.status(502).json({ error: `program generation failed: ${e.message}` });
   }
   const store = loadStore(req.userKey);
   const now = new Date().toISOString();
   store.profile = {
-    goal: args.goal, experience: args.experience, daysPerWeek: args.daysPerWeek,
-    equipment: args.equipment, limitations: args.limitations, sessionMinutes: args.sessionMinutes,
+    goal: genProfile.goal, experience: genProfile.experience, daysPerWeek: genProfile.daysPerWeek,
+    equipment: genProfile.equipment, limitations: genProfile.limitations, sessionMinutes: genProfile.sessionMinutes,
+    split: genProfile.split, splitCustom: genProfile.splitCustom,
+    variety: genProfile.variety || 'Consistent',
+    setsOptions: genProfile.setsOptions || [], repRanges: genProfile.repRanges || [],
+    repStyle: genProfile.repStyle || 'Standard', deload: genProfile.deload || 'None',
+    focusedMuscles: genProfile.focusedMuscles || [], excludedMuscles: genProfile.excludedMuscles || [],
+    warmup: !!genProfile.warmup, stretching: !!genProfile.stretching, supersets: !!genProfile.supersets,
+    dropsets: !!genProfile.dropsets, warmupSets: !!genProfile.warmupSets,
+    restTimer: genProfile.restTimer !== false,
+    source: (store.profile && store.profile.source) || 'onboarding',
     createdAt: (store.profile && store.profile.createdAt) || now, updatedAt: now,
+    settingsV2: true,
   };
   const prog = await installProgram(store, gen.program, gen.source);
   store.coachMessages.push({
@@ -763,6 +836,9 @@ function parseSettings(b, current) {
   const repStyle = pick(b.repStyle, REP_STYLE_OPTIONS, current.repStyle);
   const deload = pick(b.deload, DELOAD_OPTIONS, current.deload);
   if (split === undefined || variety === undefined || repStyle === undefined || deload === undefined) return null;
+  const splitCustom = b.splitCustom === undefined ? current.splitCustom
+    : (typeof b.splitCustom === 'string' ? b.splitCustom.slice(0, 160) : null);
+  if (splitCustom === null) return null;
   const setsOptions = b.setsOptions === undefined ? current.setsOptions : cleanSetsOptions(b.setsOptions);
   const repRanges = b.repRanges === undefined ? current.repRanges : cleanRepRanges(b.repRanges);
   const focusedRaw = b.focusedMuscles === undefined ? current.focusedMuscles : cleanMuscles(b.focusedMuscles);
@@ -772,7 +848,7 @@ function parseSettings(b, current) {
   return {
     goal: b.goal, experience: b.experience, daysPerWeek: b.daysPerWeek,
     equipment: b.equipment, limitations: b.limitations, sessionMinutes: b.sessionMinutes,
-    split, variety, repStyle, deload, setsOptions, repRanges,
+    split, splitCustom, variety, repStyle, deload, setsOptions, repRanges,
     // Excluded wins any overlap — a muscle can't be both.
     focusedMuscles: focusedRaw.filter(m => !excludedRaw.includes(m)),
     excludedMuscles: excludedRaw,
@@ -785,7 +861,7 @@ function parseSettings(b, current) {
 function generationSignature(p) {
   return JSON.stringify([
     p.goal, p.experience, p.daysPerWeek, [...p.equipment].sort(), p.limitations, p.sessionMinutes,
-    p.split, p.variety, p.setsOptions, p.repRanges, p.repStyle, p.deload,
+    p.split, p.splitCustom, p.variety, p.setsOptions, p.repRanges, p.repStyle, p.deload,
     p.focusedMuscles, p.excludedMuscles, p.warmup, p.stretching, p.supersets, p.dropsets, p.warmupSets,
   ]);
 }
@@ -863,7 +939,7 @@ app.post('/api/workouts/:id/complete', requireAuth, async (req, res) => {
         createWeekWorkouts(store, prog.id, {
           name: prog.name, summary: prog.summary, rationale: prog.rationale,
           weeklySplit: prog.weeklySplit, progressionRule: prog.progressionRule, days,
-        }, 1);
+        }, 1, { seedFromHistory: true });
         next = store.workouts.filter(w => w.status === 'planned').sort((a, b) => a.id - b.id)[0] || null;
       }
     }
