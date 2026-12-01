@@ -7,6 +7,10 @@
  * the SAME output shapes, and calls a real model API when a key is
  * configured on the server:
  *
+ *   MODEL_API_KEY      -> Meta Model API, Muse Wonder (AI_MODEL optional)
+ *                         PREFERRED brain when present (OpenAI-shaped
+ *                         Chat Completions at api.meta.ai/v1;
+ *                         META_MODEL_API_BASE overrides the base URL)
  *   ANTHROPIC_API_KEY  -> Anthropic Messages API   (AI_MODEL optional)
  *   OPENAI_API_KEY     -> OpenAI Chat Completions  (AI_MODEL optional)
  *
@@ -45,21 +49,36 @@
  *   Substitutions   { alternatives: [{ name, muscle, why, sets, reps, cue }] }
  */
 
+const MODEL_API_KEY = process.env.MODEL_API_KEY || '';
 const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY || '';
 const OPENAI_API_KEY = process.env.OPENAI_API_KEY || '';
 const AI_MODEL = process.env.AI_MODEL || '';
+const META_MODEL_API_BASE = (process.env.META_MODEL_API_BASE || 'https://api.meta.ai/v1').replace(/\/+$/, '');
 
+/* Provider order: Meta (Muse Wonder) first — it is the brain the owner
+ * chose for every app — then Anthropic, then OpenAI, then no key at all
+ * and the honest fallback below takes over. */
 function provider() {
+  if (MODEL_API_KEY) return { name: 'meta', model: AI_MODEL || 'muse-wonder-1.0' };
   if (ANTHROPIC_API_KEY) return { name: 'anthropic', model: AI_MODEL || 'claude-sonnet-4-5' };
   if (OPENAI_API_KEY) return { name: 'openai', model: AI_MODEL || 'gpt-4o' };
   return null;
 }
 
+/* The brain's name as a person would say it — the status must never
+ * claim a brain the app doesn't actually have. */
+function brainLabel(p) {
+  if (p.name === 'meta') return 'Muse Wonder via Meta';
+  if (p.name === 'anthropic') return `${p.model} via Anthropic`;
+  if (p.name === 'openai') return `${p.model} via OpenAI`;
+  return p.model;
+}
+
 function aiStatus() {
   const p = provider();
   return p
-    ? { live: true, provider: p.name, model: p.model }
-    : { live: false, provider: null, model: null };
+    ? { live: true, provider: p.name, model: p.model, label: brainLabel(p) }
+    : { live: false, provider: null, model: null, label: null };
 }
 
 /* ---------- live model call: prompt in, JSON out ---------- */
@@ -98,16 +117,24 @@ async function completeJson(prompt, shapeHint) {
     const text = (d.content || []).filter(b => b.type === 'text').map(b => b.text).join('');
     return extractJson(text);
   }
-  const r = await fetch('https://api.openai.com/v1/chat/completions', {
+  /* OpenAI-shaped Chat Completions: the Meta Model API (preferred) and
+   * OpenAI itself share this shape — same request, different door. */
+  const isMeta = p.name === 'meta';
+  const url = isMeta ? `${META_MODEL_API_BASE}/chat/completions` : 'https://api.openai.com/v1/chat/completions';
+  const body = {
+    model: p.model,
+    messages: [{ role: 'user', content: full }],
+  };
+  /* OpenAI takes an explicit JSON mode; the Meta surface answers the
+   * same prompt instruction without it, and extractJson tolerates
+   * fences either way — so only OpenAI gets the extra field. */
+  if (!isMeta) body.response_format = { type: 'json_object' };
+  const r = await fetch(url, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', authorization: `Bearer ${OPENAI_API_KEY}` },
-    body: JSON.stringify({
-      model: p.model,
-      response_format: { type: 'json_object' },
-      messages: [{ role: 'user', content: full }],
-    }),
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${isMeta ? MODEL_API_KEY : OPENAI_API_KEY}` },
+    body: JSON.stringify(body),
   });
-  if (!r.ok) throw new Error(`openai API ${r.status}: ${(await r.text()).slice(0, 200)}`);
+  if (!r.ok) throw new Error(`${p.name} API ${r.status}: ${(await r.text()).slice(0, 200)}`);
   const d = await r.json();
   return extractJson(d.choices && d.choices[0] && d.choices[0].message.content);
 }

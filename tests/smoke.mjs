@@ -19,6 +19,7 @@
  */
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -35,7 +36,7 @@ function check(name, cond, extra = '') {
 async function boot(port, dataDir, extraEnv = {}) {
   const proc = spawn('node', ['server.js'], {
     cwd: ROOT,
-    env: { ...process.env, PORT: String(port), DATA_DIR: dataDir, ANTHROPIC_API_KEY: '', OPENAI_API_KEY: '', ...extraEnv },
+    env: { ...process.env, PORT: String(port), DATA_DIR: dataDir, MODEL_API_KEY: '', META_MODEL_API_BASE: '', ANTHROPIC_API_KEY: '', OPENAI_API_KEY: '', ...extraEnv },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   proc.stderr.on('data', d => process.stderr.write(`[server] ${d}`));
@@ -384,6 +385,58 @@ console.log('— legacy migration (existing password + data carry over, nothing 
   } finally { proc.kill(); }
 }
 
+
+/* =============== 8. Meta Model API provider (mocked — no real key) =============== */
+console.log('— Meta Model API provider (local mock, dummy key) —');
+{
+  // A local stand-in for https://api.meta.ai/v1: captures the request the
+  // app builds and answers with a canned OpenAI-shaped coach reply. The
+  // real API is never called — there is no real key in the test env.
+  const captured = [];
+  const mock = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', d => { raw += d; });
+    req.on('end', () => {
+      captured.push({ method: req.method, url: req.url, auth: req.headers.authorization, body: JSON.parse(raw || '{}') });
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({ reply: 'Mock Wonder coach reply.', actionType: 'none', updatedExercises: [] }) } }],
+      }));
+    });
+  });
+  await new Promise(r => mock.listen(0, '127.0.0.1', r));
+  const mockBase = `http://127.0.0.1:${mock.address().port}/v1`;
+  // An Anthropic key is set TOO: Meta must still win the provider order.
+  const { proc, base } = await boot(18748, tmp('meta'), {
+    MODEL_API_KEY: 'dummy-meta-key',
+    ANTHROPIC_API_KEY: 'dummy-anthropic-key',
+    META_MODEL_API_BASE: mockBase,
+  });
+  const api = client(base);
+  try {
+    await api('POST', '/api/auth/signup', { username: 'metalifter', password: 'meta-pass-1' });
+    let r = await api('GET', '/api/bootstrap');
+    check('meta: status reports live', r.json.ai.live === true, JSON.stringify(r.json.ai));
+    check('meta: provider picked over Anthropic', r.json.ai.provider === 'meta', JSON.stringify(r.json.ai));
+    check('meta: model is Muse Wonder', r.json.ai.model === 'muse-wonder-1.0', JSON.stringify(r.json.ai));
+    check('meta: brain named honestly', r.json.ai.label === 'Muse Wonder via Meta', JSON.stringify(r.json.ai));
+
+    r = await api('POST', '/api/coach/send', { content: 'Why is this exercise in my program?' });
+    check('meta: coach send accepted', r.status === 200, JSON.stringify(r.json).slice(0, 200));
+    r = await api('GET', '/api/bootstrap');
+    const lastCoach = r.json.coachMessages[r.json.coachMessages.length - 1];
+    check('meta: coach answer came from the model, not the fallback', lastCoach.content === 'Mock Wonder coach reply.', lastCoach.content);
+
+    check('meta: exactly one API call was made', captured.length === 1, `got ${captured.length}`);
+    if (captured.length) {
+      const c = captured[0];
+      check('meta: request hits Chat Completions', c.method === 'POST' && c.url === '/v1/chat/completions', `${c.method} ${c.url}`);
+      check('meta: key sent as Bearer token', c.auth === 'Bearer dummy-meta-key', String(c.auth));
+      check('meta: request model is Muse Wonder', c.body.model === 'muse-wonder-1.0', JSON.stringify(c.body).slice(0, 200));
+      check('meta: request carries the coached prompt', Array.isArray(c.body.messages) && /personal AI coach/.test(c.body.messages[0].content || ''));
+    }
+  } finally { proc.kill(); mock.close(); }
+}
 
 console.log(failures ? `\n${failures} FAILURE(S)` : '\nALL GREEN');
 process.exit(failures ? 1 : 0);

@@ -1089,5 +1089,5 @@ migrateLegacyOwner();
 
 app.listen(PORT, () => {
   const s = ai.aiStatus();
-  console.log(`Workout app on port ${PORT} (data: ${DATA_DIR}) — AI: ${s.live ? `${s.provider}/${s.model}` : 'not connected (built-in fallbacks)'}`);
+  console.log(`Workout app on port ${PORT} (data: ${DATA_DIR}) — AI: ${s.live ? (s.label || `${s.provider}/${s.model}`) : 'not connected (built-in fallbacks)'}`);
 });
