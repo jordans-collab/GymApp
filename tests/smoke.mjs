@@ -806,5 +806,138 @@ console.log('— share (completion flash share button + text builder + fallback)
   } finally { proc.kill(); }
 }
 
+/* =============== 12. full Gravl history: visible + used =============== */
+console.log('— full history (75 sessions visible w/ set detail; generation + coach read ALL of it) —');
+{
+  // (a) Boot-seed path — Jordan's production shape. The History tab's
+  // data source is the bootstrap payload: it must carry every session
+  // and every set row, not summaries.
+  const dir = tmp('histseed');
+  fs.copyFileSync(REAL_CSV, path.join(dir, 'gravl.csv'));
+  const { proc, base } = await boot(18753, dir);
+  const api = client(base);
+  try {
+    let r = await api('POST', '/api/auth/signup', { username: 'jordan', password: 'hist-pass-1' });
+    check('history: first sign-up claims the seeded Gravl pool', r.status === 200 && r.json.claimedGravl === true, JSON.stringify(r.json));
+
+    r = await api('GET', '/api/bootstrap');
+    const completed = r.json.workouts.filter(w => w.status === 'completed');
+    check('history: payload carries all 75 completed sessions', completed.length === 75, `got ${completed.length}`);
+    const sorted = completed.slice().sort((a, b) => String(a.completedAt).localeCompare(String(b.completedAt)));
+    check('history: oldest session is 2026-05-23, newest 2026-11-30',
+      String(sorted[0].completedAt).startsWith('2026-05-23') && String(sorted[sorted.length - 1].completedAt).startsWith('2026-11-30'),
+      `${sorted[0].completedAt} .. ${sorted[sorted.length - 1].completedAt}`);
+    const may = sorted[0];
+    const mayExs = JSON.parse(may.exercisesJson);
+    check('history: the May 23 session carries its exercises + set rows',
+      may.title === 'Cardio' && mayExs.length >= 1 && mayExs[0].sets.length >= 1 && mayExs[0].sets.every(s => s.done === true),
+      `${may.title} ${JSON.stringify(mayExs).slice(0, 120)}`);
+    const totalSets = completed.reduce((a, w) => a + JSON.parse(w.exercisesJson).reduce((b, e) => b + e.sets.filter(s => s.done).length, 0), 0);
+    check('history: payload carries all 1,373 set rows (no summary-only truncation)', totalSets === 1373, `got ${totalSets}`);
+    check('history: all 106 PRs in the payload', r.json.prs.length === 106, `got ${r.json.prs.length}`);
+    check('history: all 128 exercises in exerciseHistory', Object.keys(r.json.exerciseHistory).length === 128,
+      `got ${Object.keys(r.json.exerciseHistory).length}`);
+    const monthCounts = {};
+    for (const w of completed) monthCounts[String(w.completedAt).slice(0, 7)] = (monthCounts[String(w.completedAt).slice(0, 7)] || 0) + 1;
+    check('history: sessions span 7 months (May–Nov 2026), incl. the oldest month',
+      Object.keys(monthCounts).length === 7 && monthCounts['2026-05'] >= 1 && monthCounts['2026-11'] >= 1,
+      JSON.stringify(monthCounts));
+
+    // The served History tab: month groups, the complete PR list, and
+    // a per-session expansion to full set-by-set detail.
+    const clientRes = await fetch(`${base}/app.js`);
+    const clientJs = await clientRes.text();
+    check('history: client groups sessions by month (long month + year headings)',
+      clientJs.includes('byMonth') && clientJs.includes("month: 'long', year: 'numeric'"), `status ${clientRes.status}`);
+    check('history: client shows ALL personal records (top-12 cap removed)',
+      !clientJs.includes('prs.slice(0, 12)') && clientJs.includes('Personal records (${data.prs.length})'));
+    check('history: every session expands to its full set-by-set detail',
+      clientJs.includes("'Show all sets'") && clientJs.includes('state.historyOpen') && clientJs.includes('`Set ${i + 1}'));
+
+    // Fallback generation builds off the FULL history: every lift in
+    // the rebuilt program that exists in the history carries its last
+    // top weight — including lifts last performed months before the
+    // most recent 4 sessions (the old recent-only window).
+    const histBefore = r.json.exerciseHistory;
+    const windowStart = sorted.slice(-4).map(w => String(w.completedAt).slice(0, 10))[0];
+    r = await api('POST', '/api/regenerate', {});
+    check('history: regenerate accepted on the fallback engine', r.status === 200, JSON.stringify(r.json).slice(0, 200));
+    r = await api('GET', '/api/bootstrap');
+    const days = JSON.parse(r.json.program.structureJson);
+    let seeded = 0; const beyond = []; const mismatches = [];
+    for (const d of days) for (const e of d.exercises) {
+      const hx = histBefore[e.name];
+      if (hx && hx.lastTopWeight > 0) {
+        if (e.targetWeight === `${hx.lastTopWeight} lb`) { seeded++; if (hx.lastDate < windowStart) beyond.push(e.name); }
+        else mismatches.push(`${e.name}: ${e.targetWeight} != ${hx.lastTopWeight} lb`);
+      }
+    }
+    check('history: fallback program seeds starting weights from the full history', mismatches.length === 0 && seeded >= 3,
+      `seeded=${seeded} mismatches=${mismatches.join('; ')}`);
+    check('history: seeded lifts include one last performed before the recent-4 window', beyond.length >= 1, beyond.join(', '));
+    const bench = days.flatMap(d => d.exercises).find(e => e.name === 'Barbell Bench Press');
+    check('history: Barbell Bench Press target = 235 lb (last performed 2026-08-11)', !!bench && bench.targetWeight === '235 lb', bench && bench.targetWeight);
+    check('history: regenerate left all 75 sessions in place', r.json.workouts.filter(w => w.status === 'completed').length === 75);
+  } finally { proc.kill(); }
+}
+{
+  // (b) AI paths: with a live brain, the generation prompt and the
+  // coach context both carry the FULL per-exercise digest — last
+  // performance + best ever for every exercise ever logged.
+  const prompts = [];
+  const mock = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', d => { raw += d; });
+    req.on('end', () => {
+      const body = JSON.parse(raw || '{}');
+      const content = (body.messages && body.messages[0] && body.messages[0].content) || '';
+      prompts.push(content);
+      const payload = content.includes('"weeklySplit"')
+        ? {
+            name: 'Mock Program', summary: 'Built by the mock.', rationale: 'Mock rationale.',
+            weeklySplit: 'Push · Pull · Legs', progressionRule: 'Mock rule.',
+            days: [1, 2, 3].map(i => ({
+              label: `Day ${i}`, title: `Mock Day ${i}`, focus: 'Full body',
+              exercises: [{ name: 'Barbell Bench Press', muscle: 'Chest', sets: 3, reps: '8-12', targetWeight: 'RPE 7', restSeconds: 90, notes: 'Mock cue.' }],
+            })),
+          }
+        : { reply: 'Mock Wonder coach reply.', actionType: 'none', updatedExercises: [] };
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(payload) } }] }));
+    });
+  });
+  await new Promise(r => mock.listen(0, '127.0.0.1', r));
+  const mockBase = `http://127.0.0.1:${mock.address().port}/v1`;
+  const { proc, base } = await boot(18754, tmp('histmeta'), {
+    MODEL_API_KEY: 'dummy-meta-key', META_MODEL_API_BASE: mockBase,
+  });
+  const api = client(base);
+  try {
+    const csvText = fs.readFileSync(REAL_CSV, 'utf8');
+    await api('POST', '/api/auth/signup', { username: 'histlifter', password: 'hist-pass-1' });
+    let r = await api('POST', '/api/import/gravl-csv', csvText, { 'Content-Type': 'text/csv' });
+    check('history+AI: CSV import accepted', r.status === 200, JSON.stringify(r.json).slice(0, 200));
+
+    prompts.length = 0;
+    r = await api('POST', '/api/regenerate', {});
+    check('history+AI: regenerate accepted via the model', r.status === 200, JSON.stringify(r.json).slice(0, 200));
+    const genPrompt = prompts.find(p => p.includes('"weeklySplit"')) || '';
+    check('history+AI: generation prompt carries the FULL per-exercise history + PRs',
+      genPrompt.includes('FULL PER-EXERCISE HISTORY') && genPrompt.includes('Incline Dumbbell Curl') && genPrompt.includes('PERSONAL RECORDS'),
+      genPrompt.slice(0, 200));
+    check('history+AI: generation prompt knows Barbell Bench Press last went 235 lb on 2026-08-11',
+      genPrompt.includes('Barbell Bench Press — 2 sessions · last 2026-08-11: top 235 lb'),
+      (genPrompt.match(/Barbell Bench Press[^\n]*/) || ['line missing'])[0]);
+
+    prompts.length = 0;
+    r = await api('POST', '/api/coach/send', { content: 'What is my best leg press, and what did I bench last time I benched?' });
+    check('history+AI: coach send accepted', r.status === 200, JSON.stringify(r.json).slice(0, 200));
+    const coachPrompt = prompts[prompts.length - 1] || '';
+    check('history+AI: coach context carries the FULL per-exercise history',
+      coachPrompt.includes('FULL PER-EXERCISE HISTORY') && coachPrompt.includes('Leg Press — 6 sessions · last 2026-10-29: top 420 lb') && coachPrompt.includes('best ever 850 lb'),
+      (coachPrompt.match(/Leg Press[^\n]*/) || ['line missing'])[0]);
+  } finally { proc.kill(); mock.close(); }
+}
+
 console.log(failures ? `\n${failures} FAILURE(S)` : '\nALL GREEN');
 process.exit(failures ? 1 : 0);

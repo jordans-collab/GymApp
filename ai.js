@@ -347,7 +347,18 @@ const STRETCH_ENTRY = {
   notes: 'Hold each stretch 30 seconds: chest doorway, lat hang, hip flexors, hamstrings, calves. Breathe slow.',
 };
 
-function templateProgram(profile) {
+function templateProgram(profile, history = null) {
+  // Starting weights from the athlete's own logged history: any
+  // exercise they have performed before gets its last top-set weight
+  // as the target instead of a generic effort cue. This is what makes
+  // even the built-in generator build off the full history.
+  const histByName = {};
+  if (history && history.exerciseHistory) {
+    for (const [name, e] of Object.entries(history.exerciseHistory)) {
+      if (e && e.lastTopWeight > 0) histByName[String(name).toLowerCase()] = e;
+    }
+  }
+  let seededFromHistory = 0;
   const daysWanted = Math.min(6, Math.max(2, profile.daysPerWeek || 3));
   const focused = profile.focusedMuscles || [];
   const excluded = profile.excludedMuscles || [];
@@ -366,11 +377,20 @@ function templateProgram(profile) {
         .find(e => !picked.some(p => p.name === e.name));
       if (extra) picked.push(extra);
     }
-    const main = picked.map((e, i) => toPlanned(e, profile.goal, {
-      sets: (profile.setsOptions && profile.setsOptions.length) ? profile.setsOptions[i % profile.setsOptions.length] : null,
-      reps: (profile.repRanges && profile.repRanges.length) ? profile.repRanges[i % profile.repRanges.length] : null,
-      repStyle: profile.repStyle,
-    }));
+    const main = picked.map((e, i) => {
+      const planned = toPlanned(e, profile.goal, {
+        sets: (profile.setsOptions && profile.setsOptions.length) ? profile.setsOptions[i % profile.setsOptions.length] : null,
+        reps: (profile.repRanges && profile.repRanges.length) ? profile.repRanges[i % profile.repRanges.length] : null,
+        repStyle: profile.repStyle,
+      });
+      const hx = histByName[e.name.toLowerCase()];
+      if (hx) {
+        seededFromHistory++;
+        planned.targetWeight = `${hx.lastTopWeight} lb`;
+        planned.notes = `${planned.notes} From your logged history: last performed ${hx.lastDate}, top set ${hx.lastTopWeight} lb (best ever ${hx.maxWeight} lb).`;
+      }
+      return planned;
+    });
     if (profile.warmupSets && main.length) {
       main[0] = { ...main[0], notes: `${main[0].notes} Add 2 light ramp-up warm-up sets before your first work set.` };
     }
@@ -397,7 +417,7 @@ function templateProgram(profile) {
   return {
     name: `${profile.goal} — ${daysWanted}-Day Starter`,
     summary: `A ${daysWanted}-day weekly split built from a built-in template, matched to your equipment.`,
-    rationale: `This program came from the app's built-in starter template (the AI engine is not connected yet — it needs a model key on the server). The split, exercise picks, and starting efforts are matched to your goal, experience, equipment, and limitations, and the per-workout progression rules still adapt your next session from what you log.${splitNote}`,
+    rationale: `This program came from the app's built-in starter template (the AI engine is not connected yet — it needs a model key on the server). The split, exercise picks, and starting efforts are matched to your goal, experience, equipment, and limitations, and the per-workout progression rules still adapt your next session from what you log.${splitNote}${seededFromHistory ? ` Starting target weights for ${seededFromHistory} exercise${seededFromHistory === 1 ? '' : 's'} come straight from your logged history — your last top set on each of those lifts.` : ''}`,
     weeklySplit: splitNames,
     progressionRule: `When you complete every set of an exercise at the top of its rep range, the next session bumps the target slightly. When you miss most sets, it holds or eases off. One good session at a time.${deloadRule}`,
     days,
@@ -498,9 +518,9 @@ function settingsBlock(profile) {
 }
 
 async function generateProgram(profile, opts = {}) {
-  if (!provider()) return { source: 'fallback', program: templateProgram(profile) };
+  if (!provider()) return { source: 'fallback', program: templateProgram(profile, opts.history || null) };
   const steer = opts.steer ? `\n- Athlete's request for this rebuild: ${opts.steer}` : '';
-  const history = opts.historyText ? `\n\nRECENT LOGGED PERFORMANCE\n${opts.historyText}` : '';
+  const history = opts.historyText ? `\n\nLOGGED PERFORMANCE — the most recent sessions in detail, then the athlete's FULL per-exercise history (every exercise ever logged: last performance + best ever) and PR list. Set starting target weights from the athlete's actual last performance on each exercise, not generic numbers.\n${opts.historyText}` : '';
   const prompt = opts.regenerate
     ? `You are an expert strength coach rebuilding a training program.
 
@@ -527,7 +547,7 @@ ONBOARDING
 - Session length available: about ${profile.sessionMinutes} minutes
 
 TRAINING SETTINGS — honor all of these:
-${settingsBlock(profile)}
+${settingsBlock(profile)}${history}
 
 Build a complete weekly program with exactly ${profile.daysPerWeek} training days. For each day give 4-7 exercises that only use the available equipment and respect every limitation. Sets should be 2-5 per exercise. Reps as a range like "8-10" or a single scheme like "5". Target weights: give a concrete starting suggestion the lifter can act on (a weight if the equipment implies one, otherwise an effort cue like "RPE 7 — leaves 3 reps in reserve"). Rest seconds 45-180 based on the lift. Notes: one short form cue per exercise. The rationale must briefly explain why this split and exercise selection fits THIS goal, experience, equipment, and limitations.`;
   const program = await completeJson(prompt, PROGRAM_SHAPE);
@@ -561,7 +581,7 @@ async function coachReply(input) {
       updatedExercises: [],
     };
   }
-  const { profile, program, target, targetDesc, recentDoneText, convoText } = input;
+  const { profile, program, target, targetDesc, recentDoneText, convoText, historyDigestText } = input;
   const prompt = `You are the athlete's personal AI coach inside their workout app. Be direct, knowledgeable, and brief — a few short paragraphs max, plain language, no hype.
 
 ATHLETE: goal ${profile?.goal ?? '—'}, experience ${profile?.experience ?? '—'}, equipment ${((profile && profile.equipment) || []).join(', ') || 'full gym'}, limitations: ${profile?.limitations || 'none reported'}.
@@ -569,7 +589,7 @@ SETTINGS: ${profile ? `split ${profile.split || 'Auto'}, trains ${profile.daysPe
 PROGRAM: ${program ? `${program.name} — ${program.weeklySplit}. Why it's built this way: ${program.rationale}` : 'none yet'}
 NEXT WORKOUT: ${targetDesc}
 RECENT COMPLETED WORKOUTS: ${recentDoneText || 'none yet'}
-
+${historyDigestText ? `FULL PER-EXERCISE HISTORY — every exercise the athlete has ever logged (sessions · last performance · best ever). Use it when they ask what they did on a lift, what their best is, or what weight to use:\n${historyDigestText}` : ''}
 CONVERSATION SO FAR
 ${convoText}
 

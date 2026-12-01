@@ -149,6 +149,7 @@ const state = {
   steer: '',
   confirmReset: false,
   settingsFlash: '',
+  historyOpen: [],      // History tab: workout ids whose full set list is expanded
 };
 
 async function refresh() {
@@ -954,6 +955,44 @@ function programTab(data) {
   return frag;
 }
 
+function historyCard(w) {
+  const sd = setsDone(w);
+  const exs = parseEx(w.exercisesJson);
+  const best = exs.flatMap(e => e.sets.filter(s => s.done && s.actualWeight).map(s => ({ name: e.name, w: s.actualWeight ?? 0, r: s.actualReps ?? 0 })))
+    .sort((a, b) => b.w - a.w)[0];
+  const open = state.historyOpen.includes(w.id);
+  return h('article', { class: 'card' },
+    h('div', { class: 'row-between', style: 'align-items:baseline' },
+      h('h3', { class: 'h-ex' }, w.title),
+      h('p', { class: 'dim', style: 'font-size:14px;flex-shrink:0' }, w.completedAt ? new Date(w.completedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }) : '')),
+    h('p', { class: 'dim', style: 'margin-top:4px;font-size:14px' },
+      `${sd.done}/${sd.total} sets · ${volumeOf(w).toLocaleString()} lb total volume${best ? ` · Top set: ${best.name} ${best.w} lb × ${best.r}` : ''}`),
+    h('ul', { class: 'plain' }, exs.map(e => {
+      const doneSets = e.sets.filter(s => s.done);
+      if (!doneSets.length) return h('li', { class: 'dim' }, `${e.name} — skipped`);
+      const top = doneSets.reduce((a, b) => ((b.actualWeight ?? 0) > (a.actualWeight ?? 0) ? b : a));
+      return h('li', { class: 'day-ex' },
+        h('span', { class: 'n' }, e.name),
+        h('span', { class: 'r tnum dim' }, `${doneSets.length} sets · best ${top.actualWeight ?? '—'} lb × ${top.actualReps ?? '—'}`));
+    })),
+    h('button', {
+      type: 'button', class: 'btn-mid', style: 'margin-top:10px', 'aria-expanded': open,
+      onclick: () => {
+        state.historyOpen = open ? state.historyOpen.filter(id => id !== w.id) : [...state.historyOpen, w.id];
+        render();
+      },
+    }, open ? 'Hide all sets' : 'Show all sets'),
+    open ? h('div', { style: 'margin-top:6px' }, exs.map(e => {
+      const rows = e.sets.map((s, i) => ({ s, i })).filter(({ s }) => s.done);
+      if (!rows.length) return h('p', { class: 'dim', style: 'font-size:14px;margin-top:6px' }, `${e.name} — skipped`);
+      return h('div', { style: 'margin-top:8px' },
+        h('p', { style: 'font-weight:600;font-size:14px' }, e.name),
+        h('ul', { class: 'plain' }, rows.map(({ s, i }) =>
+          h('li', { class: 'dim', style: 'font-size:14px' },
+            `Set ${i + 1}${s.setType && s.setType !== 'Normal' ? ` (${s.setType})` : ''} — ${s.actualReps ?? '—'} reps @ ${s.actualWeight ?? '—'} lb`))));
+    })) : null);
+}
+
 function historyTab(data) {
   const completed = data.workouts.filter(w => w.status === 'completed').slice().reverse();
   const frag = h('div', {});
@@ -961,10 +1000,17 @@ function historyTab(data) {
     h('p', { class: 'kicker' }, 'Logbook'),
     h('h1', { class: 'h1' }, 'History'));
 
+  if (completed.length) {
+    const dates = completed.map(w => w.completedAt || w.createdAt).filter(Boolean).sort();
+    const fmtFull = iso => new Date(iso).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+    frag.append(h('p', { class: 'dim', style: 'margin-top:4px;font-size:15px' },
+      `${completed.length} session${completed.length === 1 ? '' : 's'} logged${dates.length ? ` · ${fmtFull(dates[0])} – ${fmtFull(dates[dates.length - 1])}` : ''}`));
+  }
+
   if (data.prs && data.prs.length) {
     frag.append(h('section', { class: 'section' },
-      h('h2', { class: 'h-sec' }, 'Personal records'),
-      h('div', { class: 'stack' }, data.prs.slice(0, 12).map(pr =>
+      h('h2', { class: 'h-sec' }, `Personal records (${data.prs.length})`),
+      h('div', { class: 'stack' }, data.prs.map(pr =>
         h('div', { class: 'card-sm row-between', style: 'align-items:baseline' },
           h('span', { style: 'font-weight:600' }, pr.exercise),
           h('span', { class: 'tnum dim' }, `${pr.weight} lb${pr.reps ? ` × ${pr.reps}` : ''}${pr.date ? ` · ${pr.date}` : ''}`))))));
@@ -974,28 +1020,25 @@ function historyTab(data) {
     frag.append(h('p', { class: 'card dim', style: 'margin-top:16px' },
       "Nothing logged yet. Finish your first session and it'll land here — and the AI will adapt the next one from it."));
   }
-  const list = h('div', { class: 'stack3' });
+  // Grouped by month, newest month first (completed is newest-first),
+  // so the whole log back to the oldest session is reachable by scroll
+  // and countable at a glance.
+  const monthKeys = [];
+  const byMonth = new Map();
   for (const w of completed) {
-    const sd = setsDone(w);
-    const exs = parseEx(w.exercisesJson);
-    const best = exs.flatMap(e => e.sets.filter(s => s.done && s.actualWeight).map(s => ({ name: e.name, w: s.actualWeight ?? 0, r: s.actualReps ?? 0 })))
-      .sort((a, b) => b.w - a.w)[0];
-    list.append(h('article', { class: 'card' },
-      h('div', { class: 'row-between', style: 'align-items:baseline' },
-        h('h3', { class: 'h-ex' }, w.title),
-        h('p', { class: 'dim', style: 'font-size:14px;flex-shrink:0' }, w.completedAt ? new Date(w.completedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : '')),
-      h('p', { class: 'dim', style: 'margin-top:4px;font-size:14px' },
-        `${sd.done}/${sd.total} sets · ${volumeOf(w).toLocaleString()} lb total volume${best ? ` · Top set: ${best.name} ${best.w} lb × ${best.r}` : ''}`),
-      h('ul', { class: 'plain' }, exs.map(e => {
-        const doneSets = e.sets.filter(s => s.done);
-        if (!doneSets.length) return h('li', { class: 'dim' }, `${e.name} — skipped`);
-        const top = doneSets.reduce((a, b) => ((b.actualWeight ?? 0) > (a.actualWeight ?? 0) ? b : a));
-        return h('li', { class: 'day-ex' },
-          h('span', { class: 'n' }, e.name),
-          h('span', { class: 'r tnum dim' }, `${doneSets.length} sets · best ${top.actualWeight ?? '—'} lb × ${top.actualReps ?? '—'}`));
-      }))));
+    const key = String(w.completedAt || w.createdAt || '').slice(0, 7);
+    if (!byMonth.has(key)) { byMonth.set(key, []); monthKeys.push(key); }
+    byMonth.get(key).push(w);
   }
-  frag.append(list);
+  for (const key of monthKeys) {
+    const group = byMonth.get(key);
+    const label = /^\d{4}-\d{2}$/.test(key)
+      ? new Date(`${key}-02T12:00:00`).toLocaleDateString(undefined, { month: 'long', year: 'numeric' })
+      : 'Earlier';
+    frag.append(h('section', { class: 'section' },
+      h('h2', { class: 'h-sec' }, `${label} — ${group.length} session${group.length === 1 ? '' : 's'}`),
+      h('div', { class: 'stack3' }, group.map(w => historyCard(w)))));
+  }
 
   if (data.adjustments.length > 0) {
     frag.append(h('section', { class: 'section' },

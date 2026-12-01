@@ -334,6 +334,78 @@ function perfByExercise(workout) {
   return out;
 }
 
+/* Per-exercise history folded from EVERY completed workout in the
+ * store (same shape the Gravl import stores in store.exerciseHistory),
+ * merged with the stored exerciseHistory for any exercise that has no
+ * session record. This is the full-history source generation and the
+ * coach read — never a recent slice. */
+function computeExerciseHistory(store) {
+  const out = {};
+  const done = store.workouts
+    .filter(w => w.status === 'completed')
+    .slice()
+    .sort((a, b) => String(a.completedAt || a.createdAt || '').localeCompare(String(b.completedAt || b.createdAt || '')));
+  for (const w of done) {
+    const date = String(w.completedAt || w.createdAt || '').slice(0, 10);
+    for (const ex of safeParse(w.exercisesJson, [])) {
+      const sets = (ex.sets ?? []).filter(s => s.done);
+      if (!sets.length) continue;
+      const top = sets.reduce((m, s) => Math.max(m, s.actualWeight || 0), 0);
+      const e = out[ex.name] || (out[ex.name] = { sessions: 0, lastDate: '', lastTopWeight: 0, lastSets: [], maxWeight: 0 });
+      e.sessions++;
+      if (top > e.maxWeight) e.maxWeight = top;
+      if (date >= e.lastDate) {
+        e.lastDate = date;
+        e.lastTopWeight = top;
+        e.lastSets = sets.map(s => ({ reps: s.actualReps, weight: s.actualWeight, setType: s.setType }));
+      }
+    }
+  }
+  for (const [name, e] of Object.entries(store.exerciseHistory || {})) {
+    if (!out[name] && e && e.sessions > 0) out[name] = e;
+  }
+  return out;
+}
+
+/* One line per exercise ever logged: sessions, last performance (date,
+ * top weight, the actual sets), best ever. Newest first. */
+function exerciseDigestText(store) {
+  const hist = computeExerciseHistory(store);
+  const rows = Object.entries(hist)
+    .filter(([, e]) => e && e.sessions > 0)
+    .sort((a, b) => String(b[1].lastDate || '').localeCompare(String(a[1].lastDate || '')));
+  if (!rows.length) return '';
+  return rows.map(([name, e]) => {
+    const sets = (e.lastSets || []).map(s => `${s.reps ?? '?'} @ ${s.weight ?? '?'} lb`).join(', ');
+    return `${name} — ${e.sessions} session${e.sessions === 1 ? '' : 's'} · last ${e.lastDate || '?'}: top ${e.lastTopWeight || 0} lb${sets ? ` (sets: ${sets})` : ''} · best ever ${e.maxWeight || 0} lb`;
+  }).join('\n');
+}
+
+/* The history context handed to program generation: the most recent
+ * sessions in full set-level detail, then the FULL per-exercise
+ * digest (every exercise ever logged), then the PR list. */
+function historyContextText(store) {
+  const recent = store.workouts.filter(w => w.status === 'completed').slice(-4).reverse();
+  const parts = [recent.length
+    ? recent.map(w => `${w.title} — ${perfSummary(w)}`).join('\n\n')
+    : 'No completed workouts yet.'];
+  const digest = exerciseDigestText(store);
+  if (digest) parts.push(`FULL PER-EXERCISE HISTORY (every exercise ever logged — last performance and best ever):\n${digest}`);
+  const prs = store.prs || [];
+  if (prs.length) parts.push(`PERSONAL RECORDS: ${prs.map(p => `${p.exercise} ${p.weight} lb${p.reps ? ` × ${p.reps}` : ''}`).join('; ')}`);
+  return parts.join('\n\n');
+}
+
+/* The history payload for ai.generateProgram: the context text plus
+ * the structured per-exercise history the fallback generator seeds
+ * starting weights from. */
+function generationHistory(store) {
+  return {
+    historyText: historyContextText(store),
+    history: { exerciseHistory: computeExerciseHistory(store), prs: store.prs || [] },
+  };
+}
+
 function programOut(p) {
   if (!p) return null;
   return {
@@ -637,7 +709,7 @@ app.post('/api/onboarding', requireAuth, async (req, res) => {
   if (!validOnboarding(args)) return res.status(400).json({ error: 'onboarding answers are incomplete or out of range' });
   let gen;
   try {
-    gen = await ai.generateProgram(args, {});
+    gen = await ai.generateProgram(args, generationHistory(loadStore(req.userKey)));
   } catch (e) {
     return res.status(502).json({ error: `program generation failed: ${e.message}` });
   }
@@ -662,11 +734,9 @@ app.post('/api/regenerate', requireAuth, async (req, res) => {
   const steer = typeof (req.body || {}).steer === 'string' ? req.body.steer.slice(0, 500) : '';
   const store0 = loadStore(req.userKey);
   if (!store0.profile) return res.status(400).json({ error: 'Complete onboarding first.' });
-  const recent = store0.workouts.filter(w => w.status === 'completed').slice(-4).reverse();
-  const history = recent.map(w => `${w.title} — ${perfSummary(w)}`).join('\n\n') || 'No completed workouts yet.';
   let gen;
   try {
-    gen = await ai.generateProgram(effectiveProfile(store0.profile), { regenerate: true, steer, historyText: history });
+    gen = await ai.generateProgram(effectiveProfile(store0.profile), { regenerate: true, steer, ...generationHistory(store0) });
   } catch (e) {
     return res.status(502).json({ error: `program generation failed: ${e.message}` });
   }
@@ -728,10 +798,8 @@ app.post('/api/profile', requireAuth, async (req, res) => {
   const regen = generationSignature(effectiveProfile(store0.profile)) !== generationSignature(parsed);
   let gen = null;
   if (regen) {
-    const recent = store0.workouts.filter(w => w.status === 'completed').slice(-4).reverse();
-    const history = recent.map(w => `${w.title} — ${perfSummary(w)}`).join('\n\n') || 'No completed workouts yet.';
     try {
-      gen = await ai.generateProgram(parsed, { regenerate: true, steer: '', historyText: history });
+      gen = await ai.generateProgram(parsed, { regenerate: true, steer: '', ...generationHistory(store0) });
     } catch (e) {
       return res.status(502).json({ error: `program generation failed: ${e.message}` });
     }
@@ -887,7 +955,8 @@ app.post('/api/coach/send', requireAuth, async (req, res) => {
   try {
     result = await ai.coachReply({
       profile: prof, program: prog, target, targetDesc,
-      recentDoneText: recentDone.map(w => `${w.title} on ${(w.completedAt || '').slice(0, 10)}`).join('; '),
+      recentDoneText: recentDone.map(w => `${w.title} on ${(w.completedAt || '').slice(0, 10)} — ${perfSummary(w)}`).join('\n\n'),
+      historyDigestText: exerciseDigestText(store),
       convoText: convo,
     });
   } catch (e) {
