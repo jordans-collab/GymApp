@@ -725,9 +725,14 @@ function render() {
   if (state.tab === 'today') main.append(todayTab(data));
   else if (state.tab === 'program') main.append(programTab(data));
   else if (state.tab === 'coach') {
+    // Name the brain that is actually answering, straight from bootstrap —
+    // only when one is live. No brain connected: no label, never a fake one
+    // (the coach's own replies say plainly that it isn't connected).
+    const brainOn = !!(data.ai && data.ai.live && data.ai.label);
     main.append(
       h('p', { class: 'kicker' }, 'AI Coach'),
-      h('h1', { class: 'h1', html: 'Talk to<br>your coach', style: 'margin-bottom:16px' }),
+      h('h1', { class: 'h1', html: 'Talk to<br>your coach', style: brainOn ? 'margin-bottom:2px' : 'margin-bottom:16px' }),
+      ...(brainOn ? [h('p', { class: 'brain-label' }, data.ai.label)] : []),
       coachView(data.coachMessages));
   } else if (state.tab === 'history') main.append(historyTab(data));
 

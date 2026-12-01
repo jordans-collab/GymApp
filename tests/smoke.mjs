@@ -89,6 +89,7 @@ console.log('— core flow (onboarding → log → adapt → history) —');
     r = await api('GET', '/api/bootstrap');
     check('fresh bootstrap is empty', r.json.profile === null && r.json.program === null && r.json.workouts.length === 0);
     check('AI honestly reported as not connected', r.json.ai.live === false);
+    check('no brain label when not connected', r.json.ai.label === null);
 
     r = await api('POST', '/api/onboarding', {
       goal: 'Build muscle', experience: 'Intermediate — 1–3 years', daysPerWeek: 3,
@@ -420,6 +421,14 @@ console.log('— Meta Model API provider (local mock, dummy key) —');
     check('meta: provider picked over Anthropic', r.json.ai.provider === 'meta', JSON.stringify(r.json.ai));
     check('meta: model is Muse Wonder', r.json.ai.model === 'muse-wonder-1.0', JSON.stringify(r.json.ai));
     check('meta: brain named honestly', r.json.ai.label === 'Muse Wonder via Meta', JSON.stringify(r.json.ai));
+
+    // The Coach screen must actually show that label: the served client
+    // renders a .brain-label line fed by bootstrap's ai.label when live.
+    const clientRes = await fetch(`${base}/app.js`);
+    const clientJs = await clientRes.text();
+    check('meta: coach screen renders the brain label', clientRes.status === 200 && clientJs.includes('brain-label') && clientJs.includes('data.ai.label'), `status ${clientRes.status}`);
+    const cssRes = await fetch(`${base}/styles.css`);
+    check('meta: brain label is styled', cssRes.status === 200 && (await cssRes.text()).includes('.brain-label'), `status ${cssRes.status}`);
 
     r = await api('POST', '/api/coach/send', { content: 'Why is this exercise in my program?' });
     check('meta: coach send accepted', r.status === 200, JSON.stringify(r.json).slice(0, 200));

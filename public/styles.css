@@ -54,6 +54,7 @@ button:disabled { cursor: not-allowed; }
 .wrap-onboard { max-width: 36rem; margin: 0 auto; padding: 24px 16px 4rem; }
 
 .kicker { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.2em; color: var(--accent); margin: 0; }
+.brain-label { font-size: 14px; font-weight: 600; color: var(--dim); margin: 0 0 16px; }
 .h1 { font-family: "Barlow Condensed", "Arial Narrow", sans-serif; font-size: 48px; font-weight: 700; text-transform: uppercase; line-height: 0.95; margin: 4px 0 0; }
 .h-workout { font-family: "Barlow Condensed", "Arial Narrow", sans-serif; font-size: 36px; font-weight: 700; text-transform: uppercase; line-height: 0.95; margin: 0; }
 .h-ex { font-family: "Barlow Condensed", "Arial Narrow", sans-serif; font-size: 30px; font-weight: 600; text-transform: uppercase; line-height: 0.95; margin: 0; }
