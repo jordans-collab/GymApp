@@ -587,3 +587,62 @@ survivor's bootstrap — the History list payload — carries all
 75 sessions and readout + console agree. Regressions: smoke
 191/191, fix-verify 33/33, round2 48/48, round3 71/71,
 claim-reset 23/23, merge-v2 37/37.
+
+## 2026-12-02 — Gravl history restore (reload the backup into the claim owner)
+
+The merge chase ended with Jordan claim-resetting into the
+claim-owner account and finding it EMPTY — the history the
+earlier rounds chased across accounts was not in that store,
+wherever else it may sit. Jordan's ruling (07:38 CT): "Reload
+all of the information from gravel." So the restore stops
+chasing and puts the backup there directly.
+
+- Boot-time, once, flag-guarded at
+  DATA_DIR/restore-gravl-v1.json (the flag file IS the report:
+  source counts, before counts, what was added, after counts).
+  Runs after mergeAccountsV2 in the boot sequence.
+- Source: the shipped official Gravl CSV export,
+  gravl-injection/gravl-workouts-2026-12-01.csv (already
+  tracked in the repo; blob identical to the local backup),
+  parsed by the same gravl-csv.js the import door uses.
+  Verified real counts: 75 sessions / 1,373 set rows / 128
+  exercises / 106 PRs, program "My Gravl Rotation", derived
+  profile — nothing invented, all from the export.
+- Target: the CLAIM OWNER's store (users.meta.gravlClaimedBy —
+  the account the claim-reset lands on). No claim owner yet →
+  left unflagged so a later boot can still run it.
+- Union + dedupe, never a blind overwrite: sessions match by
+  date + title identity (the backup carries no store ids); an
+  existing session is never duplicated; on conflict the
+  version with more logged sets wins under the existing id.
+  PRs and exercise history merge per exercise via merge-v2's
+  unionIntoStore (strongest PR, larger history entry,
+  best-ever weight preserved). The program and derived
+  profile land only when the account lacks them, through
+  applyImport, so the stored shape (and first planned week)
+  matches the original injection. End state for the claim
+  owner: the backup's totals exactly.
+- Safety gate: if the claim owner's store holds completed
+  sessions that are NOT in the backup (a foreign data set —
+  the smoke suite's legacy fixture is exactly that shape),
+  the restore leaves it completely untouched and unflagged.
+  This reload only ever tops up an empty or Gravl-only store.
+  (Found the hard way: the first cut reloaded into the smoke
+  fixture's legacy account and broke its "data carries over
+  intact" checks; the gate is the fix, and smoke is green
+  again unmodified.)
+
+Proof: tests/restore-gravl-verify.mjs 23/23 — (A) empty
+claim owner → the real bootstrap payload carries exactly
+75 completed / 1,373 sets / 128 exercises / 106 PRs, report
+before 0 → after exact, History readout agrees; (B) claim
+owner already holding 25 of the sessions, one degraded →
+50 added, the fuller backup version wins the overlap, zero
+duplicates, totals exact; (C) second boot no-op, report
+byte-identical; (D) a non-owner account byte-identical,
+still signs in to only its own data (the scenario pre-writes
+the consolidation + merge flags to mirror the live volume,
+where both already ran); (E) foreign-holding claim owner
+skipped, untouched, unflagged. Regressions: smoke 191/191,
+fix-verify 33/33, round2 48/48, round3 71/71, claim-reset
+23/23, merge-v2 37/37, data-summary 23/23.

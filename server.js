@@ -1127,6 +1127,137 @@ function mergeAccountsV2() {
   console.log(`[merge-v2] done — survivor "${survivor.username}": ${afterCounts.completed} completed workouts, ${afterCounts.sets} logged sets, ${afterCounts.exerciseHistory} exercises, ${afterCounts.prs} PRs; deleted ${report.deleted.length} account(s)`);
 }
 
+/* ---------- Gravl history restore (one-time, Dec 2) -------------------
+ * The merge chase ended here: Jordan used the claim-reset and landed
+ * on the claim-owner account, and that account is EMPTY — the Gravl
+ * history the earlier rounds chased across accounts is not in its
+ * store, wherever else it may sit. Jordan's ruling (Dec 2, 07:38 CT):
+ * "Reload all of the information from gravel."
+ *
+ * So: on boot, once, load the shipped Gravl backup (the official CSV
+ * export at gravl-injection/gravl-workouts-2026-12-01.csv — 75
+ * sessions / 1,373 set rows / 128 exercises / 106 PRs, program
+ * "My Gravl Rotation", parsed by the same gravl-csv.js the import
+ * door uses) into the CLAIM OWNER's store — the account holding
+ * users.meta.gravlClaimedBy, the one the claim-reset lands on.
+ *
+ * Union + dedupe, never a blind overwrite:
+ *   - Sessions match by identity date + title (the backup carries
+ *     no store ids); a session already present is never duplicated,
+ *     and on conflict the version with more logged sets wins, under
+ *     the existing session's id (merge-v2's rule).
+ *   - PRs and exercise history merge per exercise exactly as
+ *     merge-v2 unions them (strongest PR, larger history entry,
+ *     best-ever weight preserved), via unionIntoStore.
+ *   - The program and the derived profile land only when the
+ *     account lacks them, through applyImport so the stored shape
+ *     (and the first planned week) matches the original injection.
+ * The end state for the claim owner is the backup's totals exactly.
+ * Flag + report at DATA_DIR/restore-gravl-v1.json; a second boot
+ * changes nothing. No claim owner yet → left unflagged so a later
+ * boot can still run it. Safety gate: if the claim owner's store
+ * holds completed sessions that are NOT in the backup (a foreign
+ * data set), the restore leaves it completely untouched — this
+ * reload only ever tops up an empty or Gravl-only store. */
+const RESTORE_GRAVL_FLAG = path.join(DATA_DIR, 'restore-gravl-v1.json');
+const RESTORE_GRAVL_CSV = path.join(__dirname, 'gravl-injection', 'gravl-workouts-2026-12-01.csv');
+
+function restoreGravlHistory() {
+  if (fs.existsSync(RESTORE_GRAVL_FLAG)) return;
+  const users = loadUsers();
+  const claimKey = users.meta && users.meta.gravlClaimedBy;
+  if (!claimKey || !users.users[claimKey]) return; // no claim owner yet — a later boot can still run it
+  const ownerName = users.users[claimKey].name;
+  let parsed;
+  try {
+    parsed = parseGravlCsv(fs.readFileSync(RESTORE_GRAVL_CSV, 'utf8'));
+  } catch (e) {
+    console.error('[restore-gravl] backup CSV unreadable (left unflagged):', e.message);
+    return;
+  }
+  const store = loadStore(claimKey);
+  // Safety: this reload tops up the Gravl claim owner's account —
+  // it must never land in an account holding sessions that are NOT
+  // in the Gravl backup (a foreign data set; the smoke suite's
+  // legacy fixture is exactly that shape, and its data must carry
+  // over untouched). If any completed workout's identity is
+  // foreign, leave the store untouched and the flag unwritten; a
+  // later boot re-evaluates.
+  const backupKeys = new Set(parsed.history.map(h => `${String(h.completedAt || '').slice(0, 10)}|${String(h.title || '')}`));
+  const foreign = store.workouts.filter(w => w.status === 'completed'
+    && !backupKeys.has(`${String(w.scheduledFor || (w.completedAt ? String(w.completedAt).slice(0, 10) : ''))}|${String(w.title || '')}`));
+  if (foreign.length) {
+    console.log(`[restore-gravl] skipped — the claim owner's store holds ${foreign.length} completed workout(s) that are not in the Gravl backup; left untouched`);
+    return;
+  }
+  const report = {
+    at: new Date().toISOString(),
+    claimOwner: ownerName,
+    source: { file: 'gravl-injection/gravl-workouts-2026-12-01.csv', ...parsed.stats, prs: parsed.prs.length },
+    before: { username: ownerName, ...storeCountsV2(store) },
+    added: { workouts: 0, workoutConflicts: [], prs: 0, exerciseHistory: 0, program: null, profile: false },
+    after: null,
+  };
+  // Program + derived profile first (only what the account lacks),
+  // through applyImport so the stored shape matches the original
+  // injection — including the first planned week.
+  const doc = {};
+  if (!store.profile && parsed.profile) doc.profileDerived = parsed.profile;
+  if ((!store.programs || !store.programs.length) && parsed.program) doc.program = parsed.program;
+  if (Object.keys(doc).length) {
+    const counts = applyImport(store, doc);
+    report.added.profile = !!counts.profile;
+    report.added.program = counts.program || null;
+  }
+  // The backup as a store, in the exact shape applyImport writes —
+  // the donor for the union below.
+  const donor = emptyStore();
+  applyImport(donor, { history: parsed.history, prs: parsed.prs, exerciseHistory: parsed.exerciseHistory });
+  // PRs + exercise history: merge-v2's per-exercise union.
+  const mrep = {
+    programsAdoptedFrom: [], workoutConflicts: [], workoutsRenumbered: [], workoutsAdded: 0,
+    prsAdded: 0, prsUpgraded: [], exerciseHistoryAdded: 0, exerciseHistoryMerged: 0, profileFields: [],
+  };
+  unionIntoStore(store, { ...donor, workouts: [], programs: [], profile: null }, 'Gravl backup', mrep);
+  report.added.prs = mrep.prsAdded;
+  report.added.exerciseHistory = mrep.exerciseHistoryAdded;
+  // Sessions: union by date + title identity.
+  const keyOf = (w) => `${String(w.scheduledFor || (w.completedAt ? String(w.completedAt).slice(0, 10) : ''))}|${String(w.title || '')}`;
+  const byKey = new Map();
+  for (const w of store.workouts) if (w.status === 'completed') byKey.set(keyOf(w), w);
+  const prog = activeProgram(store);
+  let nextId = store.nextId.workout || 1;
+  for (const w of store.workouts) nextId = Math.max(nextId, (w.id || 0) + 1);
+  for (const w of donor.workouts) {
+    const k = keyOf(w);
+    const existing = byKey.get(k);
+    if (existing) {
+      const keptSets = loggedSetsOf(existing);
+      const offeredSets = loggedSetsOf(w);
+      if (offeredSets > keptSets) {
+        const replacement = { ...w, id: existing.id, programId: existing.programId ?? (prog ? prog.id : null) };
+        store.workouts[store.workouts.indexOf(existing)] = replacement;
+        byKey.set(k, replacement);
+        report.added.workoutConflicts.push({ session: k, kept: 'backup', keptSets: offeredSets, droppedSets: keptSets });
+        console.log(`[restore-gravl] session conflict "${k}": backup version kept (${offeredSets} logged sets over ${keptSets})`);
+      } else {
+        report.added.workoutConflicts.push({ session: k, kept: 'existing', keptSets, droppedSets: offeredSets });
+      }
+      continue;
+    }
+    const copy = { ...w, id: nextId++, programId: prog ? prog.id : null };
+    store.workouts.push(copy);
+    byKey.set(k, copy);
+    report.added.workouts++;
+  }
+  store.nextId.workout = Math.max(store.nextId.workout || 1, nextId);
+  saveStore(store);
+  const after = storeCountsV2(store);
+  report.after = { username: ownerName, ...after };
+  writeJson(RESTORE_GRAVL_FLAG, report);
+  console.log(`[restore-gravl] done — claim owner reloaded from the Gravl backup: ${after.completed} completed workouts, ${after.sets} logged sets, ${after.exerciseHistory} exercises, ${after.prs} PRs (added ${report.added.workouts} workouts, resolved ${report.added.workoutConflicts.length} overlap(s))`);
+}
+
 /* ---------- pages ------------------------------------------------------ */
 /* The app shell is never cached: HTML, JS, and CSS go out no-store so a
  * deploy reaches the installed phone app on its next open — a cached
@@ -2506,6 +2637,7 @@ app.get('/sw.js', (req, res) => {
 migrateLegacyOwner();
 consolidateOwnerAccounts();
 mergeAccountsV2();
+restoreGravlHistory();
 
 app.listen(PORT, () => {
   const s = ai.aiStatus();
