@@ -146,6 +146,15 @@ let dirA;
   check('A: History readout line agrees — 75 / 1,373 / 128',
     ds.workoutsCompleted === 75 && ds.setsLogged === 1373 && ds.exercisesInHistory === 128,
     JSON.stringify(ds));
+  check('A: data-summary + accounts-summary carry the restore report',
+    !!ds.restore && ds.restore.after.completed === 75 && ds.restore.addedWorkouts === 75
+    && !!sum.restore && sum.restore.after.completed === 75 && sum.restore.addedWorkouts === 75,
+    JSON.stringify({ dsRestore: !!ds.restore, sumRestore: !!sum.restore }));
+  const adm = (await c('GET', '/api/admin/console')).json || {};
+  check('A: Admin console carries the restore report (after 75, backup 75/1,373/128)',
+    !!adm.restore && adm.restore.after.completed === 75 && adm.restore.source.sessions === 75
+    && adm.restore.source.setRows === 1373 && adm.restore.source.exercises === 128,
+    JSON.stringify(adm.restore));
   proc.kill(); await sleep(300);
 }
 

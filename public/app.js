@@ -1703,6 +1703,28 @@ function adminTab(data) {
   frag.append(h('section', { class: 'section' },
     h('h2', { class: 'h-sec' }, 'Account merge'),
     mergeBody));
+  const rs = ad.restore;
+  const restoreBody = !rs
+    ? h('p', { class: 'card dim' }, 'No Gravl restore has run on this app yet.')
+    : h('article', { class: 'card' },
+        h('p', { style: 'font-size:14px' }, `Ran ${rs.at ? new Date(rs.at).toLocaleString() : '—'} · claim owner: ${rs.claimOwner || '—'}`),
+        rs.source
+          ? h('p', { class: 'dim', style: 'margin-top:4px;font-size:14px' },
+              `Backup: ${rs.source.sessions} workouts · ${Number(rs.source.setRows || 0).toLocaleString()} sets · ${rs.source.exercises} exercises · ${rs.source.prs} PRs (${rs.source.firstDate} → ${rs.source.lastDate})`)
+          : null,
+        rs.before
+          ? h('p', { class: 'dim', style: 'margin-top:4px;font-size:14px' },
+              `Before — ${rs.before.username}: ${rs.before.completed} workouts · ${Number(rs.before.sets || 0).toLocaleString()} sets · ${rs.before.exerciseHistory} exercises · ${rs.before.prs} PRs`)
+          : null,
+        h('p', { class: 'dim', style: 'margin-top:4px;font-size:14px' },
+          `${rs.addedWorkouts || 0} workouts added from the Gravl backup · ${rs.conflictsResolved || 0} overlapping session${rs.conflictsResolved === 1 ? '' : 's'} resolved · ${rs.prsAdded || 0} PRs added`),
+        rs.after
+          ? h('p', { class: 'dim', style: 'margin-top:4px;font-size:14px' },
+              `After — ${rs.after.username}: ${rs.after.completed} workouts · ${Number(rs.after.sets || 0).toLocaleString()} sets · ${rs.after.exerciseHistory} exercises · ${rs.after.prs} PRs`)
+          : null);
+  frag.append(h('section', { class: 'section' },
+    h('h2', { class: 'h-sec' }, 'Gravl restore'),
+    restoreBody));
   return frag;
 }
 

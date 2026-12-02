@@ -627,6 +627,38 @@ function mergeReportSummary() {
   };
 }
 
+/* The Gravl restore report, trimmed to what the History line and the
+ * owner console show: when it ran, who the claim owner was, the
+ * backup's totals, the before counts, how many sessions it added,
+ * and the after counts. */
+function restoreReportSummary() {
+  const r = readJson(RESTORE_GRAVL_FLAG, null);
+  if (!r) return null;
+  return {
+    at: r.at || null,
+    claimOwner: r.claimOwner || null,
+    source: r.source ? {
+      sessions: r.source.sessions || 0, setRows: r.source.setRows || 0,
+      exercises: r.source.exercises || 0, prs: r.source.prs || 0,
+      firstDate: r.source.firstDate || '', lastDate: r.source.lastDate || '',
+    } : null,
+    before: r.before ? {
+      username: r.before.username || null, completed: r.before.completed || 0,
+      sets: r.before.sets || 0, exerciseHistory: r.before.exerciseHistory || 0, prs: r.before.prs || 0,
+    } : null,
+    addedWorkouts: (r.added && r.added.workouts) || 0,
+    conflictsResolved: (r.added && r.added.workoutConflicts) ? r.added.workoutConflicts.length : 0,
+    prsAdded: (r.added && r.added.prs) || 0,
+    exerciseHistoryAdded: (r.added && r.added.exerciseHistory) || 0,
+    program: (r.added && r.added.program) || null,
+    profile: !!(r.added && r.added.profile),
+    after: r.after ? {
+      username: r.after.username || null, completed: r.after.completed || 0,
+      sets: r.after.sets || 0, exerciseHistory: r.after.exerciseHistory || 0, prs: r.after.prs || 0,
+    } : null,
+  };
+}
+
 /* ---------- passwords + sessions (investing-app pattern) -------------- */
 function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -1534,6 +1566,7 @@ app.get('/api/me/data-summary', requireAuth, (req, res) => {
     claimOwner: users.meta.gravlClaimedBy === req.userKey,
     ...accountDataSummary(store),
     merge: mergeReportSummary(),
+    restore: restoreReportSummary(),
   });
 });
 
@@ -1577,6 +1610,7 @@ app.get('/api/admin/console', requireAuth, (req, res) => {
     accounts,
     stray,
     merge: mergeReportSummary(),
+    restore: restoreReportSummary(),
     consolidation: cons ? {
       at: cons.at || null, survivor: cons.survivor || null,
       deleted: (cons.deleted || []).map(d => (d && d.username) || String(d)),
@@ -2194,7 +2228,7 @@ app.get('/api/admin/accounts-summary', (req, res) => {
       hasProgram: (s.programs || []).length > 0,
     };
   });
-  res.json({ accounts, consolidation: readJson(CONSOLIDATION_FLAG, null), merge: readJson(MERGE_V2_FLAG, null) });
+  res.json({ accounts, consolidation: readJson(CONSOLIDATION_FLAG, null), merge: readJson(MERGE_V2_FLAG, null), restore: restoreReportSummary() });
 });
 
 app.post('/api/coach/apply', requireAuth, (req, res) => {
