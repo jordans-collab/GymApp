@@ -488,3 +488,50 @@ username/password/session dead, second account untouched, second
 use refused, burn survives a restart; rate-limit and no-owner
 volumes). Regressions: smoke 191/191, fix-verify 33/33,
 round2-verify 48/48, round3-verify 70/70.
+
+## 2026-12-02 — Account merge v2 + claim-reset v2
+
+Round 3's consolidation trusted the Gravl claim flag to name the
+survivor and refused to touch a history-holding non-survivor. On
+the live volume Jordan still landed on an account whose History
+reads "Nothing logged yet" — the claim flag alone does not prove
+where the data lives. His ruling: "Merge the 2 accounts."
+
+- Boot-time merge (mergeAccountsV2, after the v1 consolidation),
+  completion-flagged at DATA_DIR/merge-v2.json — the flag file IS
+  the report (before-counts by username, what merged, conflicts,
+  after-counts, deleted usernames), echoed by
+  GET /api/admin/accounts-summary.
+- Every store on the volume is enumerated: user accounts,
+  orphaned account stores (no user record), and the unclaimed
+  pool — the last two can donate history but never survive.
+- Survivor = the account with the most completed workouts
+  (tie-break: claim owner, then most logged sets). The union:
+  workouts by session identity (id + date + title); conflicts
+  keep the version with more logged sets, under the survivor's
+  existing id; id collisions renumbered, never dropped. PRs
+  strongest per exercise; exercise history larger per exercise
+  with best-ever weight the max of both; program the survivor's
+  (or the first donor's when it has none); profile/settings
+  fill-missing only. The Gravl claim flag lands on the survivor.
+- Claim-reset v2: a fresh one-time code (SHA-256 hash only;
+  CLAIM_RESET_CODE_HASH_V2 is the test-only override) at
+  POST /api/auth/claim-reset-v2, burn flag
+  DATA_DIR/claim-reset-used-v2.json, targeting the account
+  holding the claim flag — post-merge, that is the survivor.
+  Works whether or not the v1 code was ever used. The login
+  form tries v2 first and falls back to the v1 door on a 401
+  only, so an unburned v1 code still works. Both doors share
+  one handler factory; v1 semantics are unchanged.
+
+Proof: tests/merge-v2-verify.mjs 37/37 — three seeded shapes
+(history on the claim owner; history on the NON-claim account,
+claim flag moving to it; split history 50+25 with a degraded
+overlapping session) all land on exactly one account with exact
+union counts (75 / 1,373 / 128 on the real Gravl CSV), the
+survivor's own credentials signing in, the v2 reset targeting
+the survivor, and second boots byte-identical. Round-3's K2
+expectations were updated to the combined behavior: the
+consolidation still aborts on a history holder, and merge v2
+then folds it in. Regressions: smoke 191/191, fix-verify 33/33,
+round2-verify 48/48, round3-verify 71/71, claim-reset 23/23.

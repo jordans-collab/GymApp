@@ -794,6 +794,287 @@ function consolidateOwnerAccounts() {
   console.log(`[consolidation] done — survivor "${report.survivor}"; merged ${report.merged.length} item(s); deleted ${report.deleted.length} account(s); aborted ${report.aborted.length}`);
 }
 
+/* ---------- account merge v2 (one-time, Dec 2) ----------
+ * Round 3's consolidation trusted the Gravl claim flag to name the
+ * survivor and REFUSED to touch any non-survivor holding history.
+ * On the live volume that left Jordan signed into an account whose
+ * History reads "Nothing logged yet" while the history sits
+ * somewhere else — the claim flag alone does not prove where the
+ * data lives. Jordan's ruling (Dec 2, 06:49 CT): "Merge the 2
+ * accounts."
+ *
+ * This runs once on boot, AFTER the v1 consolidation, and is
+ * completion-flagged at DATA_DIR/merge-v2.json (the flag file IS
+ * the report), so a second boot changes nothing. It is defensive
+ * about where the history actually is:
+ *   - Enumerate EVERY store on the volume: each user account's
+ *     store, any orphaned account store (a stores.json key with no
+ *     user record — e.g. keyed by a display name), and the
+ *     unclaimed pool. Count per store: completed workouts, logged
+ *     set rows, exercise-history size, PRs, hasProgram, claim flag.
+ *   - SURVIVOR: the user account with the MOST completed workouts
+ *     (tie-break: the claim owner, then the most logged sets, then
+ *     key order). The claim flag alone never decides it. Orphaned
+ *     stores and the pool can donate history but can never be the
+ *     survivor — they have no credentials to sign in with.
+ *   - MERGE every other store into the survivor as a UNION,
+ *     nothing lost: workouts by session identity (id + date +
+ *     title — the shape two copies of the same imported session
+ *     share); on a same-session conflict the version with more
+ *     LOGGED sets wins, under the survivor's existing id, and the
+ *     conflict is recorded; a workout whose id is taken by a
+ *     different session is renumbered, never dropped. PRs keep
+ *     the strongest entry per exercise; exercise history keeps
+ *     the larger entry per exercise, with best-ever weight the
+ *     max of both; the program is the survivor's, or the first
+ *     donor's when the survivor has none; profile/settings fill
+ *     only the fields the survivor lacks. (Coach messages and
+ *     adjustments stay the survivor's; donor counts are recorded
+ *     in the report, not merged.)
+ *   - Only after the union is built in memory is anything
+ *     written: the survivor's store, the donors' stores and user
+ *     records deleted, their sessions killed, and the Gravl
+ *     claim flag landed on the survivor (when a claim existed or
+ *     any history survives the merge).
+ * A volume already at one account with nothing stray is written
+ * up as such and disarmed; a volume with no accounts at all is
+ * left unflagged so a later boot can still run the merge. The
+ * report is echoed by GET /api/admin/accounts-summary. */
+const MERGE_V2_FLAG = path.join(DATA_DIR, 'merge-v2.json');
+
+function storeCountsV2(store) {
+  const completed = store.workouts.filter(w => w.status === 'completed');
+  const sets = completed.reduce(
+    (n, w) => n + safeParse(w.exercisesJson, []).reduce((m, e) => m + ((e.sets || []).length), 0), 0);
+  return {
+    workoutsTotal: store.workouts.length,
+    completed: completed.length,
+    sets,
+    exerciseHistory: Object.keys(store.exerciseHistory || {}).length,
+    prs: (store.prs || []).length,
+    hasProgram: (store.programs || []).length > 0,
+    hasProfile: !!store.profile,
+  };
+}
+function loggedSetsOf(w) {
+  if (w.status !== 'completed') return 0;
+  return safeParse(w.exercisesJson, []).reduce((m, e) => m + ((e.sets || []).length), 0);
+}
+function sessionKeyOf(w) {
+  const date = String(w.scheduledFor || (w.completedAt ? String(w.completedAt).slice(0, 10) : '') || '');
+  return `${w.id}|${date}|${String(w.title || '')}`;
+}
+function unionIntoStore(survivor, other, label, mrep) {
+  // Programs first: the survivor's win; adopt the donor's only
+  // when the survivor has none (workout program links resolve
+  // against the post-adoption set).
+  if ((!survivor.programs || !survivor.programs.length) && other.programs && other.programs.length) {
+    survivor.programs = other.programs;
+    for (const p of survivor.programs) survivor.nextId.program = Math.max(survivor.nextId.program || 1, (p.id || 0) + 1);
+    mrep.programsAdoptedFrom.push(label);
+    console.log(`[merge-v2] adopted program (${other.programs.length}) from ${label} — the survivor had none`);
+  }
+  const programIds = new Set((survivor.programs || []).map(p => p.id));
+  const fitProgram = (w) => {
+    if (w.programId != null && !programIds.has(w.programId)) w.programId = null;
+    return w;
+  };
+  // Workouts: union by session identity.
+  const byKey = new Map();
+  for (const w of survivor.workouts) byKey.set(sessionKeyOf(w), w);
+  const usedIds = new Set(survivor.workouts.map(w => w.id));
+  let nextId = survivor.nextId.workout || 1;
+  for (const w of survivor.workouts) nextId = Math.max(nextId, (w.id || 0) + 1);
+  for (const w of other.workouts) {
+    const k = sessionKeyOf(w);
+    const existing = byKey.get(k);
+    if (existing) {
+      const keptSets = loggedSetsOf(existing);
+      const offeredSets = loggedSetsOf(w);
+      if (offeredSets > keptSets) {
+        // The fuller log wins, under the survivor's existing id
+        // so references to the session stay valid.
+        const replacement = fitProgram({ ...w, id: existing.id });
+        survivor.workouts[survivor.workouts.indexOf(existing)] = replacement;
+        byKey.set(k, replacement);
+        mrep.workoutConflicts.push({ session: k, from: label, kept: 'donor', keptSets: offeredSets, droppedSets: keptSets });
+        console.log(`[merge-v2] session conflict "${k}" from ${label}: donor version kept (${offeredSets} logged sets over ${keptSets})`);
+      } else {
+        mrep.workoutConflicts.push({ session: k, from: label, kept: 'survivor', keptSets, droppedSets: offeredSets });
+        console.log(`[merge-v2] session conflict "${k}" from ${label}: survivor version kept (${keptSets} logged sets over ${offeredSets})`);
+      }
+      continue;
+    }
+    const copy = fitProgram({ ...w });
+    if (usedIds.has(copy.id)) {
+      copy.id = nextId++;
+      mrep.workoutsRenumbered.push({ from: label, title: copy.title || '', newId: copy.id });
+      console.log(`[merge-v2] workout "${copy.title || ''}" from ${label} renumbered to id ${copy.id} (its id was taken by a different session)`);
+    }
+    usedIds.add(copy.id);
+    nextId = Math.max(nextId, copy.id + 1);
+    survivor.workouts.push(copy);
+    byKey.set(k, copy);
+    mrep.workoutsAdded++;
+  }
+  survivor.nextId.workout = Math.max(survivor.nextId.workout || 1, nextId);
+  // PRs: the strongest entry per exercise survives.
+  const prByExercise = new Map();
+  for (const p of survivor.prs || []) if (p && typeof p.exercise === 'string') prByExercise.set(p.exercise, p);
+  for (const p of other.prs || []) {
+    if (!p || typeof p.exercise !== 'string') continue;
+    const cur = prByExercise.get(p.exercise);
+    if (!cur) { prByExercise.set(p.exercise, p); mrep.prsAdded++; continue; }
+    const stronger = p.weight > cur.weight
+      || (p.weight === cur.weight && (p.reps || 0) > (cur.reps || 0))
+      || (p.weight === cur.weight && (p.reps || 0) === (cur.reps || 0) && String(p.date || '') > String(cur.date || ''));
+    if (stronger) { prByExercise.set(p.exercise, p); mrep.prsUpgraded.push(p.exercise); }
+  }
+  survivor.prs = [...prByExercise.values()];
+  // Exercise history: the larger entry per exercise survives,
+  // with best-ever weight the max of both — neither side's best
+  // is ever lost.
+  if (!survivor.exerciseHistory || typeof survivor.exerciseHistory !== 'object') survivor.exerciseHistory = {};
+  for (const [name, e] of Object.entries(other.exerciseHistory || {})) {
+    if (!e || typeof e !== 'object') continue;
+    const cur = survivor.exerciseHistory[name];
+    if (!cur) { survivor.exerciseHistory[name] = e; mrep.exerciseHistoryAdded++; continue; }
+    const donorWins = (e.sessions || 0) > (cur.sessions || 0)
+      || ((e.sessions || 0) === (cur.sessions || 0) && String(e.lastDate || '') > String(cur.lastDate || ''));
+    const winner = donorWins ? e : cur;
+    survivor.exerciseHistory[name] = { ...winner, maxWeight: Math.max(cur.maxWeight || 0, e.maxWeight || 0) };
+    mrep.exerciseHistoryMerged++;
+  }
+  // Profile/settings: fill only the fields the survivor lacks.
+  if (other.profile) {
+    if (!survivor.profile) {
+      survivor.profile = other.profile;
+      mrep.profileFields.push({ from: label, field: 'profile (whole)' });
+      console.log(`[merge-v2] merged profile (whole) from ${label} into the survivor`);
+    } else {
+      for (const f of PROFILE_MERGE_FIELDS) {
+        if (fieldEmpty(survivor.profile[f]) && !fieldEmpty(other.profile[f])) {
+          survivor.profile[f] = other.profile[f];
+          mrep.profileFields.push({ from: label, field: `profile.${f}` });
+          console.log(`[merge-v2] merged profile.${f} from ${label} into the survivor`);
+        }
+      }
+    }
+  }
+}
+function mergeAccountsV2() {
+  if (fs.existsSync(MERGE_V2_FLAG)) return;
+  const users = loadUsers();
+  const keys = Object.keys(users.users);
+  if (!keys.length) return; // no accounts yet — leave unflagged; a later boot can still run it
+  const all = loadAllStores();
+  const norm = (raw) => Object.assign(emptyStore(), raw && typeof raw === 'object' ? raw : {});
+  const claimKey = (users.meta && users.meta.gravlClaimedBy) || null;
+
+  const entries = keys.map(key => {
+    const store = norm(all.accounts[key]);
+    return { key, username: users.users[key].name, store, counts: storeCountsV2(store), claimOwner: key === claimKey };
+  });
+  // Donor-only sources: orphaned account stores (no user record)
+  // and the unclaimed pool — history stranded in either still
+  // belongs to the survivor.
+  const sources = [];
+  for (const k of Object.keys(all.accounts)) {
+    if (users.users[k]) continue;
+    const store = norm(all.accounts[k]);
+    const counts = storeCountsV2(store);
+    if (counts.workoutsTotal || counts.prs || counts.exerciseHistory || counts.hasProfile || counts.hasProgram) {
+      sources.push({ key: k, label: `orphaned store "${k}"`, store, counts });
+    }
+  }
+  const poolStore = norm(all.pool);
+  const poolCounts = storeCountsV2(poolStore);
+  if (poolCounts.workoutsTotal || poolCounts.prs || poolCounts.exerciseHistory || poolCounts.hasProfile || poolCounts.hasProgram) {
+    sources.push({ key: null, label: 'unclaimed pool', store: poolStore, counts: poolCounts });
+  }
+
+  const ranked = [...entries].sort((a, b) =>
+    (b.counts.completed - a.counts.completed)
+    || ((b.claimOwner ? 1 : 0) - (a.claimOwner ? 1 : 0))
+    || (b.counts.sets - a.counts.sets)
+    || (a.key < b.key ? -1 : 1));
+  const survivor = ranked[0];
+
+  const report = {
+    at: new Date().toISOString(),
+    survivor: survivor.username,
+    before: entries.map(e => ({ username: e.username, claimOwner: e.claimOwner, ...e.counts })),
+    straySources: sources.map(s => ({ source: s.label, ...s.counts })),
+    merged: {
+      workoutsAdded: 0, workoutsRenumbered: [], workoutConflicts: [],
+      prsAdded: 0, prsUpgraded: [], exerciseHistoryAdded: 0, exerciseHistoryMerged: 0,
+      profileFields: [], programsAdoptedFrom: [],
+    },
+    notMerged: [],
+    deleted: [],
+    claimMoved: null,
+    after: null,
+    nothingToMerge: false,
+  };
+
+  const donors = [
+    ...ranked.slice(1).map(e => ({ label: `account "${e.username}"`, store: e.store })),
+    ...sources.map(s => ({ label: s.label, store: s.store })),
+  ];
+  if (!donors.length) {
+    report.nothingToMerge = true;
+    report.after = { username: survivor.username, ...storeCountsV2(survivor.store) };
+    writeJson(MERGE_V2_FLAG, report);
+    console.log(`[merge-v2] nothing to merge — one account ("${survivor.username}"), no stray stores; recorded and disarmed`);
+    return;
+  }
+
+  for (const d of donors) {
+    const dc = storeCountsV2(d.store);
+    unionIntoStore(survivor.store, d.store, d.label, report.merged);
+    report.notMerged.push({ from: d.label, coachMessages: (d.store.coachMessages || []).length, adjustments: (d.store.adjustments || []).length });
+    console.log(`[merge-v2] merged ${d.label} into survivor "${survivor.username}" (donor held ${dc.completed} completed workouts, ${dc.sets} logged sets, ${dc.prs} PRs, ${dc.exerciseHistory} exercise-history entries)`);
+  }
+
+  // The Gravl claim flag lands on the survivor when a claim
+  // existed or any history survives the merge.
+  const afterCounts = storeCountsV2(survivor.store);
+  if ((claimKey || afterCounts.completed > 0 || afterCounts.prs > 0 || afterCounts.exerciseHistory > 0) && claimKey !== survivor.key) {
+    report.claimMoved = { from: claimKey ? ((users.users[claimKey] || {}).name || claimKey) : null, to: survivor.username };
+    users.meta.gravlClaimedBy = survivor.key;
+    console.log(`[merge-v2] Gravl claim moved to survivor "${survivor.username}"`);
+  }
+
+  // Commit — only now is anything written or deleted: the
+  // survivor's store in, donors' stores and user records out,
+  // donors' sessions killed (current key-based and legacy
+  // name-based alike).
+  all.accounts[survivor.key] = survivor.store;
+  for (const e of ranked.slice(1)) {
+    delete all.accounts[e.key];
+    delete users.users[e.key];
+    report.deleted.push(e.username);
+    console.log(`[merge-v2] deleting account "${e.username}" (key ${e.key}) — its data is merged into "${survivor.username}"`);
+  }
+  for (const s of sources) {
+    if (s.key === null) all.pool = emptyStore();
+    else delete all.accounts[s.key];
+  }
+  writeJson(STORES_FILE, all);
+  saveUsers(users);
+  const deadKeys = new Set(ranked.slice(1).map(e => e.key));
+  const sessions = loadSessions();
+  let swept = false;
+  for (const [token, s] of Object.entries(sessions)) {
+    if (s && deadKeys.has(usernameKey(s.user))) { delete sessions[token]; swept = true; }
+  }
+  if (swept) writeJson(SESSIONS_FILE, sessions);
+
+  report.after = { username: survivor.username, ...afterCounts };
+  writeJson(MERGE_V2_FLAG, report);
+  console.log(`[merge-v2] done — survivor "${survivor.username}": ${afterCounts.completed} completed workouts, ${afterCounts.sets} logged sets, ${afterCounts.exerciseHistory} exercises, ${afterCounts.prs} PRs; deleted ${report.deleted.length} account(s)`);
+}
+
 /* ---------- pages ------------------------------------------------------ */
 /* The app shell is never cached: HTML, JS, and CSS go out no-store so a
  * deploy reaches the installed phone app on its next open — a cached
@@ -930,88 +1211,102 @@ app.post('/api/auth/delete-account', requireAuth, (req, res) => {
 const CLAIM_RESET_FLAG = path.join(DATA_DIR, 'claim-reset-used.json');
 const CLAIM_RESET_CODE_HASH = process.env.CLAIM_RESET_CODE_HASH
   || 'c6cc81c3bed8a7896ce29387463dcce4174bfd361f157f2a82e1b103ebcf1ffb';
-const claimResetFails = new Map(); // ip -> { count, firstAt }
+/* v2 (Dec 2, with the account merge): a FRESH one-time code,
+ * because whether the v1 code was ever used is unknowable from
+ * outside the volume — v2 works regardless. Its target is the
+ * account holding the Gravl claim flag, which the merge has just
+ * guaranteed is the merge survivor (the account with the history).
+ * Own burn flag (claim-reset-used-v2.json), own rate-limit map;
+ * the v1 door keeps its exact original semantics alongside. */
+const CLAIM_RESET_V2_FLAG = path.join(DATA_DIR, 'claim-reset-used-v2.json');
+const CLAIM_RESET_V2_CODE_HASH = process.env.CLAIM_RESET_CODE_HASH_V2
+  || '683281cdb461c4ad1a0264506b8a7704ec28c59d89db3c35b628787c48624ecd';
 const CLAIM_RESET_MAX_FAILS = 5;
 const CLAIM_RESET_WINDOW_MS = 15 * 60 * 1000;
-function claimResetRateLimited(ip) {
-  const rec = claimResetFails.get(ip);
+function claimResetRateLimited(fails, ip) {
+  const rec = fails.get(ip);
   if (!rec) return false;
-  if (Date.now() - rec.firstAt > CLAIM_RESET_WINDOW_MS) { claimResetFails.delete(ip); return false; }
+  if (Date.now() - rec.firstAt > CLAIM_RESET_WINDOW_MS) { fails.delete(ip); return false; }
   return rec.count >= CLAIM_RESET_MAX_FAILS;
 }
-function claimResetRecordFail(ip) {
+function claimResetRecordFail(fails, ip) {
   const now = Date.now();
-  const rec = claimResetFails.get(ip);
-  if (!rec || now - rec.firstAt > CLAIM_RESET_WINDOW_MS) claimResetFails.set(ip, { count: 1, firstAt: now });
+  const rec = fails.get(ip);
+  if (!rec || now - rec.firstAt > CLAIM_RESET_WINDOW_MS) fails.set(ip, { count: 1, firstAt: now });
   else rec.count++;
 }
-app.post('/api/auth/claim-reset', (req, res) => {
-  const ip = req.ip || 'unknown';
-  if (fs.existsSync(CLAIM_RESET_FLAG)) {
-    console.log(`[claim-reset] refused — code already used (${new Date().toISOString()})`);
-    return res.status(410).json({ error: 'That reset code has already been used — it only works once. Sign in with the new username and password you set with it.' });
-  }
-  if (claimResetRateLimited(ip)) {
-    console.log(`[claim-reset] refused — rate limited (${new Date().toISOString()})`);
-    return res.status(429).json({ error: 'Too many wrong codes — wait 15 minutes and try again.' });
-  }
-  const users = loadUsers();
-  const ownerKey = users.meta && users.meta.gravlClaimedBy;
-  if (!ownerKey || !users.users[ownerKey]) {
-    console.log(`[claim-reset] refused — no claim owner on this volume (${new Date().toISOString()})`);
-    return res.status(409).json({ error: 'There is no account holding the workout history on this app yet, so there is nothing to reset.' });
-  }
-  const { code, username, password } = req.body || {};
-  const submitted = typeof code === 'string'
-    ? crypto.createHash('sha256').update(code.trim().toUpperCase(), 'utf8').digest()
-    : null;
-  const expected = Buffer.from(CLAIM_RESET_CODE_HASH, 'hex');
-  if (!submitted || submitted.length !== expected.length || !crypto.timingSafeEqual(submitted, expected)) {
-    claimResetRecordFail(ip);
-    console.log(`[claim-reset] failed attempt (${new Date().toISOString()})`);
-    return res.status(401).json({ error: 'That code is not right — check it and try again.' });
-  }
-  // Code is right. Validate the NEW credentials before burning anything,
-  // so a form mistake never spends the one-time code.
-  const display = String(username || '').trim();
-  if (!USERNAME_RE.test(display)) {
-    return res.status(400).json({ error: 'username must be 3-24 characters: letters, numbers, _ . -' });
-  }
-  if (typeof password !== 'string' || password.length < MIN_PASSWORD_LEN) {
-    return res.status(400).json({ error: `password must be at least ${MIN_PASSWORD_LEN} characters` });
-  }
-  const newKey = usernameKey(display);
-  if (newKey !== ownerKey && users.users[newKey]) {
-    return res.status(409).json({ error: 'that username is taken — pick another' });
-  }
-  // Apply: rename + rehash the claim-owner record, carry the Gravl
-  // claim and the account's store to the new key, and kill every
-  // session the account had (current key-based and legacy name-based).
-  const oldName = users.users[ownerKey].name;
-  delete users.users[ownerKey];
-  users.users[newKey] = { name: display, ...hashPassword(password), set_at: new Date().toISOString() };
-  users.meta.gravlClaimedBy = newKey;
-  saveUsers(users);
-  if (newKey !== ownerKey) {
-    const all = loadAllStores();
-    if (all.accounts[ownerKey]) {
-      all.accounts[newKey] = all.accounts[ownerKey];
-      delete all.accounts[ownerKey];
-      writeJson(STORES_FILE, all);
+function claimResetHandler({ flag, codeHash, tag }) {
+  const fails = new Map(); // ip -> { count, firstAt }
+  return (req, res) => {
+    const ip = req.ip || 'unknown';
+    if (fs.existsSync(flag)) {
+      console.log(`[${tag}] refused — code already used (${new Date().toISOString()})`);
+      return res.status(410).json({ error: 'That reset code has already been used — it only works once. Sign in with the new username and password you set with it.' });
     }
-  }
-  const sessions = loadSessions();
-  let swept = false;
-  for (const [token, s] of Object.entries(sessions)) {
-    if (s && usernameKey(s.user) === ownerKey) { delete sessions[token]; swept = true; }
-  }
-  if (swept) writeJson(SESSIONS_FILE, sessions);
-  // Burn the code — permanently, on the volume.
-  writeJson(CLAIM_RESET_FLAG, { used_at: new Date().toISOString(), account_was: oldName, account_now: display });
-  console.log(`[claim-reset] success — claim-owner login reset (${new Date().toISOString()})`);
-  setSessionCookie(res, createSession(newKey));
-  res.json({ ok: true, username: display });
-});
+    if (claimResetRateLimited(fails, ip)) {
+      console.log(`[${tag}] refused — rate limited (${new Date().toISOString()})`);
+      return res.status(429).json({ error: 'Too many wrong codes — wait 15 minutes and try again.' });
+    }
+    const users = loadUsers();
+    const ownerKey = users.meta && users.meta.gravlClaimedBy;
+    if (!ownerKey || !users.users[ownerKey]) {
+      console.log(`[${tag}] refused — no claim owner on this volume (${new Date().toISOString()})`);
+      return res.status(409).json({ error: 'There is no account holding the workout history on this app yet, so there is nothing to reset.' });
+    }
+    const { code, username, password } = req.body || {};
+    const submitted = typeof code === 'string'
+      ? crypto.createHash('sha256').update(code.trim().toUpperCase(), 'utf8').digest()
+      : null;
+    const expected = Buffer.from(codeHash, 'hex');
+    if (!submitted || submitted.length !== expected.length || !crypto.timingSafeEqual(submitted, expected)) {
+      claimResetRecordFail(fails, ip);
+      console.log(`[${tag}] failed attempt (${new Date().toISOString()})`);
+      return res.status(401).json({ error: 'That code is not right — check it and try again.' });
+    }
+    // Code is right. Validate the NEW credentials before burning anything,
+    // so a form mistake never spends the one-time code.
+    const display = String(username || '').trim();
+    if (!USERNAME_RE.test(display)) {
+      return res.status(400).json({ error: 'username must be 3-24 characters: letters, numbers, _ . -' });
+    }
+    if (typeof password !== 'string' || password.length < MIN_PASSWORD_LEN) {
+      return res.status(400).json({ error: `password must be at least ${MIN_PASSWORD_LEN} characters` });
+    }
+    const newKey = usernameKey(display);
+    if (newKey !== ownerKey && users.users[newKey]) {
+      return res.status(409).json({ error: 'that username is taken — pick another' });
+    }
+    // Apply: rename + rehash the claim-owner record, carry the Gravl
+    // claim and the account's store to the new key, and kill every
+    // session the account had (current key-based and legacy name-based).
+    const oldName = users.users[ownerKey].name;
+    delete users.users[ownerKey];
+    users.users[newKey] = { name: display, ...hashPassword(password), set_at: new Date().toISOString() };
+    users.meta.gravlClaimedBy = newKey;
+    saveUsers(users);
+    if (newKey !== ownerKey) {
+      const all = loadAllStores();
+      if (all.accounts[ownerKey]) {
+        all.accounts[newKey] = all.accounts[ownerKey];
+        delete all.accounts[ownerKey];
+        writeJson(STORES_FILE, all);
+      }
+    }
+    const sessions = loadSessions();
+    let swept = false;
+    for (const [token, s] of Object.entries(sessions)) {
+      if (s && usernameKey(s.user) === ownerKey) { delete sessions[token]; swept = true; }
+    }
+    if (swept) writeJson(SESSIONS_FILE, sessions);
+    // Burn the code — permanently, on the volume.
+    writeJson(flag, { used_at: new Date().toISOString(), account_was: oldName, account_now: display });
+    console.log(`[${tag}] success — claim-owner login reset (${new Date().toISOString()})`);
+    setSessionCookie(res, createSession(newKey));
+    res.json({ ok: true, username: display });
+  };
+}
+app.post('/api/auth/claim-reset', claimResetHandler({ flag: CLAIM_RESET_FLAG, codeHash: CLAIM_RESET_CODE_HASH, tag: 'claim-reset' }));
+app.post('/api/auth/claim-reset-v2', claimResetHandler({ flag: CLAIM_RESET_V2_FLAG, codeHash: CLAIM_RESET_V2_CODE_HASH, tag: 'claim-reset-v2' }));
 
 /* ---------- app routes (the Space's actions, 1:1) ----------------------- */
 app.get('/api/bootstrap', requireAuth, (req, res) => {
@@ -1648,7 +1943,7 @@ app.get('/api/admin/accounts-summary', (req, res) => {
       hasProgram: (s.programs || []).length > 0,
     };
   });
-  res.json({ accounts, consolidation: readJson(CONSOLIDATION_FLAG, null) });
+  res.json({ accounts, consolidation: readJson(CONSOLIDATION_FLAG, null), merge: readJson(MERGE_V2_FLAG, null) });
 });
 
 app.post('/api/coach/apply', requireAuth, (req, res) => {
@@ -2090,6 +2385,7 @@ app.get('/sw.js', (req, res) => {
 
 migrateLegacyOwner();
 consolidateOwnerAccounts();
+mergeAccountsV2();
 
 app.listen(PORT, () => {
   const s = ai.aiStatus();

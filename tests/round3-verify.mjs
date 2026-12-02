@@ -8,7 +8,10 @@
  *      exactly ONE account, the survivor's history counts intact,
  *      the stray setting merged in, both other stores gone, a second
  *      boot changing nothing (flag file byte-identical). Plus the
- *      safety abort: a non-survivor WITH history is left untouched.
+ *      safety abort: a non-survivor WITH history is left untouched
+ *      BY THE CONSOLIDATION — since Dec 2 the boot-time merge v2
+ *      then folds it into the survivor (Jordan: "Merge the 2
+ *      accounts"); K2 asserts that combined behavior.
  *      Plus the login fix (unknown username says so in plain words)
  *      and multi-user still working end to end (fresh account →
  *      sign in → delete via its own password).
@@ -223,7 +226,7 @@ async function saveSettings(c, overrides = {}) {
 
 /* ============ K2) consolidation safety abort ============ */
 {
-  console.log('\nK2) consolidation safety — a non-survivor WITH history is never deleted');
+  console.log('\nK2) consolidation safety abort — then merge v2 (Dec 2) folds the account in');
   const dir = tmp('abort');
   copyFileSync(CSV, join(dir, 'gravl.csv'));
   let { proc, base } = await boot(18777, dir, { IMPORT_SECRET: 'r3-secret' });
@@ -245,13 +248,28 @@ async function saveSettings(c, overrides = {}) {
 
   ({ proc, base } = await boot(18779, dir, { IMPORT_SECRET: 'r3-secret' }));
   const sum = (await raw(base, 'GET', '/api/admin/accounts-summary', { headers: SECRET })).json;
-  check('K2: keeper was NOT deleted', sum.accounts.some(a => a.username === 'keeper'), JSON.stringify(sum.accounts.map(a => a.username)));
   check('K2: the abort is recorded loudly in the consolidation report',
     ((sum.consolidation || {}).aborted || []).some(a => a.username === 'keeper'), JSON.stringify(sum.consolidation));
+  // Dec 2 directive supersedes the abort's "leave untouched"
+  // ending: Jordan ordered the accounts merged ("Merge the 2
+  // accounts"), so merge v2 — which runs after the consolidation
+  // at boot — folds keeper's history into the survivor instead of
+  // leaving a second account standing. Proven end-to-end in
+  // tests/merge-v2-verify.mjs; asserted here so this suite tracks
+  // the shipped behavior.
+  check('K2: merge v2 folds keeper into the survivor — one account, keeper\'s session preserved in the union',
+    sum.accounts.length === 1 && sum.accounts[0].username === 'Jordan' && sum.accounts[0].workoutsCompleted === 76
+    && ((sum.merge || {}).deleted || []).includes('keeper'),
+    JSON.stringify(sum.accounts.map(a => [a.username, a.workoutsCompleted])));
   const keeper2 = client(base);
-  await keeper2('POST', '/api/auth/login', { username: 'keeper', password: 'keeper-pass-1' });
-  kb = (await keeper2('GET', '/api/bootstrap')).json;
-  check('K2: keeper still signs in, history untouched', kb.workouts.filter(w => w.status === 'completed').length === 1);
+  const keeperLogin = await keeper2('POST', '/api/auth/login', { username: 'keeper', password: 'keeper-pass-1' });
+  check('K2: keeper\'s own login is gone (merged away)', keeperLogin.status === 401, `status ${keeperLogin.status}`);
+  const jordan2 = client(base);
+  await jordan2('POST', '/api/auth/login', { username: 'Jordan', password: 'owner-pass-111' });
+  kb = (await jordan2('GET', '/api/bootstrap')).json;
+  check('K2: the survivor\'s logbook holds both histories (75 + keeper\'s 1)',
+    kb.workouts.filter(w => w.status === 'completed').length === 76,
+    `completed=${kb.workouts.filter(w => w.status === 'completed').length}`);
   proc.kill(); await sleep(300);
   rmSync(dir, { recursive: true, force: true });
 }

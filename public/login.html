@@ -74,10 +74,21 @@ function render(mode) {
       msg.textContent = '';
       if (pw.value !== pw2.value) { msg.textContent = 'The two passwords don\'t match.'; return; }
       btn.disabled = true;
-      const r = await fetch('/api/auth/claim-reset', {
+      const payload = JSON.stringify({ code: code.value, username: user.value, password: pw.value });
+      let r = await fetch('/api/auth/claim-reset-v2', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code: code.value, username: user.value, password: pw.value }),
+        body: payload,
       });
+      if (r.status === 401) {
+        /* The newest code is tried first; an earlier code that was
+         * never used still works at the original door. Only a
+         * "code not right" answer falls through — a used code's
+         * answer stands. */
+        r = await fetch('/api/auth/claim-reset', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: payload,
+        });
+      }
       const d = await r.json().catch(() => ({}));
       if (r.ok) location.href = '/';
       else { btn.disabled = false; msg.textContent = d.error || 'Something went wrong.'; }
