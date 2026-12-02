@@ -912,6 +912,107 @@ app.post('/api/auth/delete-account', requireAuth, (req, res) => {
   res.json({ ok: true });
 });
 
+/* ---------- one-time claim-owner credential reset -----------------------
+ * Jordan forgot BOTH the username and the password of the Gravl
+ * claim-owner account (Dec 2) and there is no recovery email on file,
+ * so Merlin generated a one-time reset code out of band. Only the
+ * code's SHA-256 hash ships here — the plaintext never touches the
+ * repo, the logs, or the data volume. POSTing the code with a NEW
+ * username + password renames and re-keys ONLY the claim-owner
+ * account (users.meta.gravlClaimedBy — the same survivor the
+ * consolidation kept), moves its store to the new key, kills its
+ * sessions, and then burns the code forever: the used-flag lives at
+ * DATA_DIR/claim-reset-used.json, on the volume, so no restart or
+ * redeploy can ever re-arm it. A test-only env override
+ * (CLAIM_RESET_CODE_HASH) lets the suite exercise the flow with its
+ * own throwaway code; production never sets it. Wrong codes are
+ * refused in plain words and rate-limited per IP. */
+const CLAIM_RESET_FLAG = path.join(DATA_DIR, 'claim-reset-used.json');
+const CLAIM_RESET_CODE_HASH = process.env.CLAIM_RESET_CODE_HASH
+  || 'c6cc81c3bed8a7896ce29387463dcce4174bfd361f157f2a82e1b103ebcf1ffb';
+const claimResetFails = new Map(); // ip -> { count, firstAt }
+const CLAIM_RESET_MAX_FAILS = 5;
+const CLAIM_RESET_WINDOW_MS = 15 * 60 * 1000;
+function claimResetRateLimited(ip) {
+  const rec = claimResetFails.get(ip);
+  if (!rec) return false;
+  if (Date.now() - rec.firstAt > CLAIM_RESET_WINDOW_MS) { claimResetFails.delete(ip); return false; }
+  return rec.count >= CLAIM_RESET_MAX_FAILS;
+}
+function claimResetRecordFail(ip) {
+  const now = Date.now();
+  const rec = claimResetFails.get(ip);
+  if (!rec || now - rec.firstAt > CLAIM_RESET_WINDOW_MS) claimResetFails.set(ip, { count: 1, firstAt: now });
+  else rec.count++;
+}
+app.post('/api/auth/claim-reset', (req, res) => {
+  const ip = req.ip || 'unknown';
+  if (fs.existsSync(CLAIM_RESET_FLAG)) {
+    console.log(`[claim-reset] refused — code already used (${new Date().toISOString()})`);
+    return res.status(410).json({ error: 'That reset code has already been used — it only works once. Sign in with the new username and password you set with it.' });
+  }
+  if (claimResetRateLimited(ip)) {
+    console.log(`[claim-reset] refused — rate limited (${new Date().toISOString()})`);
+    return res.status(429).json({ error: 'Too many wrong codes — wait 15 minutes and try again.' });
+  }
+  const users = loadUsers();
+  const ownerKey = users.meta && users.meta.gravlClaimedBy;
+  if (!ownerKey || !users.users[ownerKey]) {
+    console.log(`[claim-reset] refused — no claim owner on this volume (${new Date().toISOString()})`);
+    return res.status(409).json({ error: 'There is no account holding the workout history on this app yet, so there is nothing to reset.' });
+  }
+  const { code, username, password } = req.body || {};
+  const submitted = typeof code === 'string'
+    ? crypto.createHash('sha256').update(code.trim().toUpperCase(), 'utf8').digest()
+    : null;
+  const expected = Buffer.from(CLAIM_RESET_CODE_HASH, 'hex');
+  if (!submitted || submitted.length !== expected.length || !crypto.timingSafeEqual(submitted, expected)) {
+    claimResetRecordFail(ip);
+    console.log(`[claim-reset] failed attempt (${new Date().toISOString()})`);
+    return res.status(401).json({ error: 'That code is not right — check it and try again.' });
+  }
+  // Code is right. Validate the NEW credentials before burning anything,
+  // so a form mistake never spends the one-time code.
+  const display = String(username || '').trim();
+  if (!USERNAME_RE.test(display)) {
+    return res.status(400).json({ error: 'username must be 3-24 characters: letters, numbers, _ . -' });
+  }
+  if (typeof password !== 'string' || password.length < MIN_PASSWORD_LEN) {
+    return res.status(400).json({ error: `password must be at least ${MIN_PASSWORD_LEN} characters` });
+  }
+  const newKey = usernameKey(display);
+  if (newKey !== ownerKey && users.users[newKey]) {
+    return res.status(409).json({ error: 'that username is taken — pick another' });
+  }
+  // Apply: rename + rehash the claim-owner record, carry the Gravl
+  // claim and the account's store to the new key, and kill every
+  // session the account had (current key-based and legacy name-based).
+  const oldName = users.users[ownerKey].name;
+  delete users.users[ownerKey];
+  users.users[newKey] = { name: display, ...hashPassword(password), set_at: new Date().toISOString() };
+  users.meta.gravlClaimedBy = newKey;
+  saveUsers(users);
+  if (newKey !== ownerKey) {
+    const all = loadAllStores();
+    if (all.accounts[ownerKey]) {
+      all.accounts[newKey] = all.accounts[ownerKey];
+      delete all.accounts[ownerKey];
+      writeJson(STORES_FILE, all);
+    }
+  }
+  const sessions = loadSessions();
+  let swept = false;
+  for (const [token, s] of Object.entries(sessions)) {
+    if (s && usernameKey(s.user) === ownerKey) { delete sessions[token]; swept = true; }
+  }
+  if (swept) writeJson(SESSIONS_FILE, sessions);
+  // Burn the code — permanently, on the volume.
+  writeJson(CLAIM_RESET_FLAG, { used_at: new Date().toISOString(), account_was: oldName, account_now: display });
+  console.log(`[claim-reset] success — claim-owner login reset (${new Date().toISOString()})`);
+  setSessionCookie(res, createSession(newKey));
+  res.json({ ok: true, username: display });
+});
+
 /* ---------- app routes (the Space's actions, 1:1) ----------------------- */
 app.get('/api/bootstrap', requireAuth, (req, res) => {
   const store = loadStore(req.userKey);

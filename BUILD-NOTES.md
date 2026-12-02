@@ -453,3 +453,38 @@ consolidated survivor, including an unrelated save afterwards.
 - All testing on throwaway DATA_DIRs/accounts. Jordan's live data
   was not touched; the consolidation runs on the live volume at
   deploy time and is verified there via the accounts-summary surface.
+
+## 2026-12-02 — Claim-owner credential reset (one-time)
+
+Jordan forgot both the username and the password of the Gravl
+claim-owner account, and there is no recovery email on file. Fix:
+a one-time reset code, generated out of band by Merlin; only its
+SHA-256 hash ships in server.js (CLAIM_RESET_CODE_HASH, with a
+test-only env override of the same name so the suite can use a
+throwaway code — the real plaintext exists nowhere in this repo).
+
+- Login page: "Forgot your login?" (sign-in mode) → a reset screen
+  explaining in plain words what it does, with code + new username
+  + new password fields.
+- POST /api/auth/claim-reset applies ONLY to the claim owner
+  (users.meta.gravlClaimedBy — the consolidation's survivor): it
+  renames the account, rehashes the new password (scrypt), carries
+  the Gravl claim and the account's store to the new key, kills
+  every session the account had, and signs the athlete in.
+- The code burns permanently on use: DATA_DIR/claim-reset-used.json
+  on the volume — restarts and redeploys can never re-arm it. The
+  flag check runs before everything, forever.
+- Form mistakes never spend the code: the new username/password
+  are validated (format, length, not-taken) only AFTER the code
+  verifies but BEFORE anything is applied or burned.
+- Wrong codes: plain-words 401, per-IP rate limit (5 fails / 15
+  min → 429, even for the right code inside the window). The code
+  itself is never logged — only success/failure + timestamp.
+- No claim owner on the volume → 409 refusal, nothing burned.
+
+Proof: tests/claim-reset-verify.mjs 23/23 (full cycle on the real
+Gravl CSV: history + program ride to the new username, old
+username/password/session dead, second account untouched, second
+use refused, burn survives a restart; rate-limit and no-owner
+volumes). Regressions: smoke 191/191, fix-verify 33/33,
+round2-verify 48/48, round3-verify 70/70.

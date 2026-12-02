@@ -54,6 +54,45 @@ function render(mode) {
   const c = el('div', 'login-card');
   const msg = el('div', 'login-err');
 
+  if (mode === 'reset') {
+    const h = el('h2', null, 'Reset your login');
+    c.appendChild(h);
+    const expl = el('p', null, 'This sets a new username and password on the account that holds your workout history. It works once — after that, sign in with the new login you set here.');
+    c.appendChild(expl);
+    const code = input('text', 'The one-time code from Merlin', 'off');
+    code.autocapitalize = 'characters'; code.autocorrect = 'off'; code.spellcheck = false;
+    c.appendChild(el('label', null, 'One-time reset code')); c.appendChild(code);
+    const user = input('text', 'Pick one you will remember', 'username');
+    user.autocapitalize = 'none'; user.autocorrect = 'off'; user.spellcheck = false;
+    c.appendChild(el('label', null, 'New username')); c.appendChild(user);
+    const pw = input('password', 'Password (6+ characters)', 'new-password');
+    c.appendChild(el('label', null, 'New password')); c.appendChild(pw);
+    const pw2 = input('password', 'Type it again', 'new-password');
+    c.appendChild(el('label', null, 'Confirm it')); c.appendChild(pw2);
+    const btn = el('button', 'login-go', 'Set my new login');
+    btn.onclick = async () => {
+      msg.textContent = '';
+      if (pw.value !== pw2.value) { msg.textContent = 'The two passwords don\'t match.'; return; }
+      btn.disabled = true;
+      const r = await fetch('/api/auth/claim-reset', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: code.value, username: user.value, password: pw.value }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok) location.href = '/';
+      else { btn.disabled = false; msg.textContent = d.error || 'Something went wrong.'; }
+    };
+    pw2.addEventListener('keydown', e => { if (e.key === 'Enter') btn.click(); });
+    c.appendChild(btn);
+    const back = el('button', 'btn-ghost', 'Back to sign in');
+    back.style.marginTop = '8px';
+    back.onclick = () => render('signin');
+    c.appendChild(back);
+    c.appendChild(msg);
+    card.appendChild(c);
+    return;
+  }
+
   const tabs = el('div', 'row');
   tabs.style.gap = '8px';
   tabs.style.marginBottom = '14px';
@@ -108,6 +147,10 @@ function render(mode) {
     };
     pw.addEventListener('keydown', e => { if (e.key === 'Enter') btn.click(); });
     c.appendChild(btn);
+    const forgot = el('button', 'btn-ghost', 'Forgot your login?');
+    forgot.style.marginTop = '8px';
+    forgot.onclick = () => render('reset');
+    c.appendChild(forgot);
   }
   c.appendChild(msg);
   card.appendChild(c);
