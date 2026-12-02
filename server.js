@@ -575,6 +575,58 @@ function bootstrap(store) {
   };
 }
 
+/* ---------- owner data readout + admin console --------------------------
+ * The truth about an account's data, from inside the athlete's own
+ * session — no admin secret. One counting helper serves every
+ * surface, and the math is the same everywhere (completed workouts,
+ * and the set rows inside their exercisesJson), so the History
+ * readout, the owner console, /api/admin/accounts-summary, and the
+ * merge report all agree by construction. */
+function accountDataSummary(store) {
+  const completed = store.workouts.filter(w => w.status === 'completed');
+  const setsLogged = completed.reduce(
+    (n, w) => n + safeParse(w.exercisesJson, []).reduce((m, e) => m + ((e.sets || []).length), 0), 0);
+  const prog = activeProgram(store);
+  return {
+    workoutsCompleted: completed.length,
+    workoutsTotal: store.workouts.length,
+    setsLogged,
+    exercisesInHistory: Object.keys(store.exerciseHistory || {}).length,
+    prs: (store.prs || []).length,
+    programName: prog ? prog.name : null,
+    hasProgram: (store.programs || []).length > 0,
+    hasProfile: !!store.profile,
+  };
+}
+/* The merge-v2 report, trimmed to what the History line and the
+ * owner console show: when it ran, who survived, the before counts
+ * per account, which stray stores fed in, who was merged in and
+ * deleted, how many overlapping sessions it resolved, and the
+ * after counts. */
+function mergeReportSummary() {
+  const r = readJson(MERGE_V2_FLAG, null);
+  if (!r) return null;
+  const slim = (c) => c ? {
+    username: c.username || null, completed: c.completed || 0, sets: c.sets || 0,
+    exerciseHistory: c.exerciseHistory || 0, prs: c.prs || 0,
+  } : null;
+  return {
+    at: r.at || null,
+    survivor: r.survivor || null,
+    nothingToMerge: !!r.nothingToMerge,
+    before: (r.before || []).map(c => ({ ...slim(c), claimOwner: !!c.claimOwner })),
+    straySources: (r.straySources || []).map(c => ({
+      source: c.source || 'stray store', completed: c.completed || 0, sets: c.sets || 0,
+      exerciseHistory: c.exerciseHistory || 0, prs: c.prs || 0,
+    })),
+    deleted: r.deleted || [],
+    claimMoved: r.claimMoved || null,
+    workoutsAdded: r.merged ? (r.merged.workoutsAdded || 0) : 0,
+    conflictsResolved: r.merged ? (r.merged.workoutConflicts || []).length : 0,
+    after: slim(r.after),
+  };
+}
+
 /* ---------- passwords + sessions (investing-app pattern) -------------- */
 function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -1313,6 +1365,10 @@ app.get('/api/bootstrap', requireAuth, (req, res) => {
   const store = loadStore(req.userKey);
   const data = bootstrap(store);
   data.username = req.userName;
+  /* The Admin nav item renders only for the owner — the account
+   * holding the Gravl claim (the merge survivor). Everyone else's
+   * bootstrap says false and the console endpoint refuses them. */
+  data.isOwner = loadUsers().meta.gravlClaimedBy === req.userKey;
   /* The empty-History trap: training data is strictly per account,
    * and the imported Gravl history belongs to whichever account
    * claimed it. If THIS account has never completed a workout but
@@ -1332,6 +1388,70 @@ app.get('/api/bootstrap', requireAuth, (req, res) => {
     }
   }
   res.json(data);
+});
+
+/* The signed-in account's own server-side counts — the History
+ * tab's "On the server for this account" line. Session-auth only;
+ * it returns the caller's own numbers and nobody else's, so the
+ * athlete can see exactly what the server holds for the account
+ * he is actually signed in as. */
+app.get('/api/me/data-summary', requireAuth, (req, res) => {
+  const users = loadUsers();
+  const store = loadStore(req.userKey);
+  res.json({
+    username: req.userName,
+    claimOwner: users.meta.gravlClaimedBy === req.userKey,
+    ...accountDataSummary(store),
+    merge: mergeReportSummary(),
+  });
+});
+
+/* The owner console's data: every account on the volume with the
+ * same counts the data-summary uses, any stray store or pool that
+ * still holds data, and the merge report. Owner-only — the
+ * session must belong to the account holding the Gravl claim
+ * (the merge survivor); any other signed-in account gets a plain
+ * 403, and its bootstrap never flags the Admin nav item.
+ * Read-only: nothing here writes. */
+app.get('/api/admin/console', requireAuth, (req, res) => {
+  const users = loadUsers();
+  if (users.meta.gravlClaimedBy !== req.userKey) {
+    return res.status(403).json({ error: 'the admin console belongs to the account that owns this app' });
+  }
+  const all = loadAllStores();
+  const accounts = Object.keys(users.users).map(k => {
+    const s = Object.assign(emptyStore(), all.accounts[k] || {});
+    return {
+      username: users.users[k].name,
+      claimOwner: k === users.meta.gravlClaimedBy,
+      current: k === req.userKey,
+      ...accountDataSummary(s),
+    };
+  });
+  const stray = [];
+  for (const k of Object.keys(all.accounts)) {
+    if (users.users[k]) continue;
+    const s = Object.assign(emptyStore(), all.accounts[k] || {});
+    const sum = accountDataSummary(s);
+    if (sum.workoutsTotal || sum.prs || sum.exercisesInHistory || sum.hasProgram || sum.hasProfile) {
+      stray.push({ label: `Store "${k}" — no account`, ...sum });
+    }
+  }
+  const poolSum = accountDataSummary(Object.assign(emptyStore(), all.pool || {}));
+  if (poolSum.workoutsTotal || poolSum.prs || poolSum.exercisesInHistory || poolSum.hasProgram || poolSum.hasProfile) {
+    stray.push({ label: 'Unclaimed pool — no account', ...poolSum });
+  }
+  const cons = readJson(CONSOLIDATION_FLAG, null);
+  res.json({
+    accounts,
+    stray,
+    merge: mergeReportSummary(),
+    consolidation: cons ? {
+      at: cons.at || null, survivor: cons.survivor || null,
+      deleted: (cons.deleted || []).map(d => (d && d.username) || String(d)),
+      aborted: (cons.aborted || []).map(a => (a && a.username) || String(a)),
+    } : null,
+  });
 });
 
 function validOnboarding(b) {

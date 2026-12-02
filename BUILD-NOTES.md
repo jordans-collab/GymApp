@@ -535,3 +535,55 @@ expectations were updated to the combined behavior: the
 consolidation still aborts on a history holder, and merge v2
 then folds it in. Regressions: smoke 191/191, fix-verify 33/33,
 round2-verify 48/48, round3-verify 71/71, claim-reset 23/23.
+
+## 2026-12-02 — Owner data readout + Admin console
+
+Merge v2 shipped and ran, but Jordan — signed in — still saw
+"Nothing logged yet," and the merge report sits behind the
+IMPORT_SECRET door, which is closed from the agent's seat. The
+truth now comes from inside his own session instead.
+
+Read-path audit first (why this build is a readout, not a
+rewrite): the History tab lists GET /api/bootstrap's workouts
+filtered on status === 'completed', straight from the signed-in
+account's store in stores.json. Merge v2 unioned into that same
+array, in that same file, keyed by that same user key, counting
+on that same status string; the Gravl import writes that same
+status. No pagination, no date window, no client-side caching
+of bootstrap (localStorage holds only appearance + in-progress
+set drafts), boot order migrate → consolidate → merge, and the
+load-time seeds never touch completed workouts. There is no
+field, collection, or filter mismatch to fix — so what remains
+is WHICH account/store his session reads and what the merge
+actually found live, and that is exactly what these surfaces
+show.
+
+- GET /api/me/data-summary (session auth, no secret): the
+  caller's OWN counts — completed workouts, set rows, exercise
+  count, PRs, program name, claim flag — plus the merge report
+  summary. One helper (accountDataSummary) feeds it, the
+  console, and matches accounts-summary's math, so every
+  surface agrees by construction.
+- History tab: "On the server for this account: N workouts ·
+  M sets · K exercises" at the top (and inside the empty-state
+  card when the list is empty), plus "Accounts merged into
+  this one: …" when the merge deleted accounts.
+- GET /api/admin/console (session auth + claim holder only,
+  else 403): every account on the volume with the same counts
+  (current account marked), stray stores and the pool when
+  they hold anything, the merge report (before per account,
+  deleted, claim move, conflicts resolved, after), and the
+  consolidation report's survivor/deleted/aborted. Bootstrap
+  now carries isOwner; the Admin nav item renders ONLY for
+  the owner. Read-only throughout — nothing here writes.
+
+Proof: tests/data-summary-verify.mjs 23/23 — a post-merge
+volume (survivor 75/1,373/128 + a second account + reports on
+file): signed-out 401s, non-owner gets its own zeros, a 403
+from the console, and no isOwner flag; owner counts match
+accounts-summary to the digit; and an end-to-end run of the
+real merge (history on the non-claim account) where the
+survivor's bootstrap — the History list payload — carries all
+75 sessions and readout + console agree. Regressions: smoke
+191/191, fix-verify 33/33, round2 48/48, round3 71/71,
+claim-reset 23/23, merge-v2 37/37.

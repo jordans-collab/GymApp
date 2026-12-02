@@ -41,6 +41,8 @@ const api = {
     return d;
   },
   bootstrap: () => api.call('/api/bootstrap'),
+  dataSummary: () => api.call('/api/me/data-summary'),
+  adminConsole: () => api.call('/api/admin/console'),
   completeOnboarding: (a) => api.call('/api/onboarding', { method: 'POST', body: a }),
   saveProfile: (a) => api.call('/api/profile', { method: 'POST', body: a }),
   regenerateProgram: (steer) => api.call('/api/regenerate', { method: 'POST', body: { steer } }),
@@ -286,10 +288,18 @@ const state = {
   confirmReset: false,
   settingsFlash: '',
   historyOpen: [],      // History tab: workout ids whose full set list is expanded
+  dataSummary: null,    // /api/me/data-summary — the signed-in account's server counts
+  dataSummaryBusy: false,
+  adminData: null,      // /api/admin/console — owner only
+  adminBusy: false,
+  adminError: '',
 };
 
 async function refresh() {
   state.data = await api.bootstrap();
+  state.dataSummary = null;
+  state.adminData = null;
+  state.adminError = '';
   render();
 }
 
@@ -1529,12 +1539,30 @@ function historyCard(w) {
     })) : null);
 }
 
+/* The server's own count for the signed-in account, in one plain
+ * line — the History tab's ground truth. If the list below and
+ * this line ever disagree, the line is what the server holds and
+ * the disagreement itself is the bug report. */
+function serverCountsText(ds) {
+  return `On the server for this account: ${ds.workoutsCompleted} workout${ds.workoutsCompleted === 1 ? '' : 's'} · ${Number(ds.setsLogged || 0).toLocaleString()} sets · ${ds.exercisesInHistory} exercises`;
+}
+
 function historyTab(data) {
   const completed = data.workouts.filter(w => w.status === 'completed').slice().reverse();
+  const ds = state.dataSummary && !state.dataSummary.error ? state.dataSummary : null;
   const frag = h('div', {});
   frag.append(
     h('p', { class: 'kicker' }, 'Logbook'),
     h('h1', { class: 'h1' }, 'History'));
+
+  if (ds) {
+    frag.append(h('p', { class: 'dim', style: 'margin-top:6px;font-size:14px' }, serverCountsText(ds)));
+    const mergedNames = ds.merge ? (ds.merge.deleted || []) : [];
+    if (mergedNames.length) {
+      frag.append(h('p', { class: 'dim', style: 'font-size:14px' },
+        `Accounts merged into this one: ${mergedNames.join(', ')}`));
+    }
+  }
 
   if (data.historyHint && data.historyHint.claimedByOther) {
     frag.append(h('div', { class: 'note-box', role: 'alert', style: 'margin-top:16px;border-color:var(--hot)' },
@@ -1564,6 +1592,7 @@ function historyTab(data) {
 
   if (completed.length === 0) {
     frag.append(h('p', { class: 'card dim', style: 'margin-top:16px' },
+      ds ? `${serverCountsText(ds)}. ` : '',
       "Nothing logged yet. Finish your first session and it'll land here — and the AI will adapt the next one from it."));
   }
   // Grouped by month, newest month first (completed is newest-first),
@@ -1603,6 +1632,80 @@ function historyTab(data) {
   return frag;
 }
 
+/* ================= Admin (owner only) =================
+ * Renders only when bootstrap flags this account as the owner
+ * (isOwner) — the nav item doesn't exist for anyone else, and the
+ * endpoint behind it refuses non-owner sessions anyway. Read-only:
+ * every account's counts, any store with no account, and the
+ * merge report, in plain words on one phone screen. */
+function countsText(c) {
+  return `${c.workoutsCompleted} workout${c.workoutsCompleted === 1 ? '' : 's'} · ${Number(c.setsLogged || 0).toLocaleString()} sets · ${c.exercisesInHistory} exercises · ${c.prs} PR${c.prs === 1 ? '' : 's'}`;
+}
+
+function adminTab(data) {
+  const frag = h('div', {});
+  frag.append(
+    h('p', { class: 'kicker' }, 'Owner'),
+    h('h1', { class: 'h1' }, 'Admin'));
+  const ad = state.adminData;
+  if (state.adminError) {
+    frag.append(h('p', { class: 'card dim', style: 'margin-top:16px' }, `Couldn't load the console: ${state.adminError}`));
+    return frag;
+  }
+  if (!ad) {
+    frag.append(h('p', { class: 'dim', style: 'margin-top:16px' }, 'Loading…'));
+    return frag;
+  }
+  frag.append(h('section', { class: 'section' },
+    h('h2', { class: 'h-sec' }, `Accounts on this app (${ad.accounts.length})`),
+    h('div', { class: 'stack' }, ad.accounts.map(a =>
+      h('article', { class: 'card' },
+        h('p', { style: 'font-weight:600;font-size:17px' },
+          a.username,
+          a.current ? h('span', { class: 'dim', style: 'font-weight:400;font-size:14px' }, ' — this account') : null),
+        a.claimOwner
+          ? h('p', { class: 'dim', style: 'font-size:14px' }, 'Holds the Gravl history claim — the account that survived the merge')
+          : null,
+        h('p', { class: 'dim', style: 'margin-top:4px;font-size:14px' }, countsText(a)),
+        h('p', { class: 'dim', style: 'font-size:14px' }, a.programName ? `Program: ${a.programName}` : 'No program'))))));
+  if (ad.stray && ad.stray.length) {
+    frag.append(h('section', { class: 'section' },
+      h('h2', { class: 'h-sec' }, 'Stores with no account'),
+      h('div', { class: 'stack' }, ad.stray.map(s =>
+        h('article', { class: 'card' },
+          h('p', { style: 'font-weight:600' }, s.label),
+          h('p', { class: 'dim', style: 'margin-top:4px;font-size:14px' }, countsText(s)))))));
+  }
+  const m = ad.merge;
+  const mergeBody = !m
+    ? h('p', { class: 'card dim' }, 'No merge report on this app yet — the merge has not run here.')
+    : h('article', { class: 'card' },
+        h('p', { style: 'font-size:14px' }, `Ran ${m.at ? new Date(m.at).toLocaleString() : '—'} · survivor: ${m.survivor || '—'}`),
+        m.nothingToMerge
+          ? h('p', { class: 'dim', style: 'margin-top:4px;font-size:14px' }, 'It found nothing to merge — one account and no stray stores at the time.')
+          : null,
+        ...(m.before || []).map(b => h('p', { class: 'dim', style: 'margin-top:4px;font-size:14px' },
+          `Before — ${b.username}${b.claimOwner ? ' (claim owner)' : ''}: ${b.completed} workouts · ${Number(b.sets || 0).toLocaleString()} sets · ${b.exerciseHistory} exercises · ${b.prs} PRs`)),
+        ...(m.straySources || []).map(s => h('p', { class: 'dim', style: 'margin-top:4px;font-size:14px' },
+          `Before — ${s.source}: ${s.completed} workouts · ${Number(s.sets || 0).toLocaleString()} sets · ${s.exerciseHistory} exercises · ${s.prs} PRs`)),
+        (m.deleted || []).length
+          ? h('p', { class: 'dim', style: 'margin-top:4px;font-size:14px' }, `Merged in and removed: ${m.deleted.join(', ')}`)
+          : null,
+        m.claimMoved
+          ? h('p', { class: 'dim', style: 'margin-top:4px;font-size:14px' }, `The Gravl claim moved from ${m.claimMoved.from || 'no account'} to ${m.claimMoved.to}.`)
+          : null,
+        h('p', { class: 'dim', style: 'margin-top:4px;font-size:14px' },
+          `${m.workoutsAdded || 0} workouts added · ${m.conflictsResolved || 0} overlapping session${m.conflictsResolved === 1 ? '' : 's'} resolved`),
+        m.after
+          ? h('p', { class: 'dim', style: 'margin-top:4px;font-size:14px' },
+              `After — ${m.after.username}: ${m.after.completed} workouts · ${Number(m.after.sets || 0).toLocaleString()} sets · ${m.after.exerciseHistory} exercises · ${m.after.prs} PRs`)
+          : null);
+  frag.append(h('section', { class: 'section' },
+    h('h2', { class: 'h-sec' }, 'Account merge'),
+    mergeBody));
+  return frag;
+}
+
 /* ================= App shell ================= */
 function render() {
   const data = state.data;
@@ -1627,6 +1730,24 @@ function render() {
     return;
   }
 
+  /* Lazy one-time loads for the tabs that need a second endpoint.
+   * Each fires once per refresh cycle; a failure parks an error
+   * marker instead of refetching on every render. */
+  if (state.tab === 'history' && !state.dataSummary && !state.dataSummaryBusy) {
+    state.dataSummaryBusy = true;
+    api.dataSummary()
+      .then(ds => { state.dataSummary = ds; })
+      .catch(() => { state.dataSummary = { error: true }; })
+      .finally(() => { state.dataSummaryBusy = false; render(); });
+  }
+  if (state.tab === 'admin' && data.isOwner && !state.adminData && !state.adminBusy && !state.adminError) {
+    state.adminBusy = true;
+    api.adminConsole()
+      .then(ad => { state.adminData = ad; })
+      .catch(e => { state.adminError = e.message; })
+      .finally(() => { state.adminBusy = false; render(); });
+  }
+
   const main = h('main', { class: 'wrap' });
   if (state.tab === 'today') main.append(todayTab(data));
   else if (state.tab === 'program') main.append(programTab(data));
@@ -1641,10 +1762,12 @@ function render() {
       ...(brainOn ? [h('p', { class: 'brain-label' }, data.ai.label)] : []),
       coachView(data.coachMessages));
   } else if (state.tab === 'history') main.append(historyTab(data));
+  else if (state.tab === 'admin' && data.isOwner) main.append(adminTab(data));
 
   const nav = h('nav', { class: 'nav', 'aria-label': 'Main' },
     h('div', { class: 'nav-inner' },
-      [['today', 'Today'], ['program', 'Program'], ['coach', 'Coach'], ['history', 'History']].map(([t, label]) =>
+      [['today', 'Today'], ['program', 'Program'], ['coach', 'Coach'], ['history', 'History'],
+        ...(data.isOwner ? [['admin', 'Admin']] : [])].map(([t, label]) =>
         h('button', {
           type: 'button', class: state.tab === t ? 'on' : '', 'aria-current': state.tab === t ? 'page' : null,
           onclick: () => { state.tab = t; state.settingsFlash = ''; render(); window.scrollTo(0, 0); },
