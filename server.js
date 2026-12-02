@@ -120,6 +120,50 @@ const VARIETY_OPTIONS = ['Consistent', 'Balanced', 'Varied'];
 const REP_STYLE_OPTIONS = ['Standard', 'To failure', 'Tempo'];
 const DELOAD_OPTIONS = ['None', 'Every 4 weeks', 'Every 6 weeks', 'Every 8 weeks'];
 const MUSCLE_OPTIONS = ['Chest', 'Back', 'Shoulders', 'Biceps', 'Triceps', 'Quads', 'Hamstrings', 'Glutes', 'Calves', 'Core'];
+/* Round-3 settings. Every one is wired to a behavior (see ai.js and
+ * the client): units convert at the glass, training days place the
+ * week's sessions, equipment access restricts generation, the rest
+ * duration/auto-start drive the timer, warm-up sets become real
+ * ramp sets, progression pace scales the rollover step, the cardio
+ * finisher pre-adds to new workouts, the blocklist is enforced in
+ * generation/coach/swaps, appearance drives the theme. */
+const UNIT_OPTIONS = ['lb', 'kg'];
+const ACCESS_OPTIONS = ['Full gym', 'Dumbbells + bodyweight', 'Home minimal'];
+const PACE_OPTIONS = ['Conservative', 'Standard', 'Aggressive'];
+const CARDIO_OPTIONS = ['Treadmill', 'Stationary Bike', 'Rowing Machine', 'Stair Climber', 'Elliptical'];
+const APPEARANCE_OPTIONS = ['Auto', 'Light', 'Dark'];
+const WEEKDAY_OPTIONS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+const REST_SECONDS_OPTIONS = [60, 90, 120, 180];
+/* Equipment access presets → the equipment tags generation may use.
+ * ai.js resolves the identical mapping for its prompt; the server
+ * injects the resolved tags onto the effective profile (below), so
+ * exercise picking reads exactly one source. null = no restriction. */
+const ACCESS_TAGS = {
+  'Full gym': null,
+  'Dumbbells + bodyweight': ['Dumbbells', 'Bench', 'Resistance bands'],
+  'Home minimal': ['Dumbbells', 'Resistance bands'],
+};
+function cleanWeekdays(v) {
+  if (!Array.isArray(v)) return null;
+  if (v.some(d => !WEEKDAY_OPTIONS.includes(d))) return null;
+  return WEEKDAY_OPTIONS.filter(d => v.includes(d)); // canonical order, deduped; [] = no pick
+}
+function cleanBlocked(v) {
+  if (!Array.isArray(v) || v.length > 40) return null;
+  const out = [];
+  for (const raw of v) {
+    if (typeof raw !== 'string') return null;
+    const name = raw.trim().slice(0, 60);
+    if (name && !out.some(n => n.toLowerCase() === name.toLowerCase())) out.push(name);
+  }
+  return out;
+}
+const WEEKDAY_NUM = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+function weekdayNums(p) {
+  if (!p || !Array.isArray(p.trainingDays) || !p.trainingDays.length) return null;
+  const nums = p.trainingDays.map(d => WEEKDAY_NUM[d]).filter(n => Number.isInteger(n));
+  return nums.length ? nums : null;
+}
 
 function cleanSetsOptions(v) {
   if (!Array.isArray(v)) return null;
@@ -142,7 +186,7 @@ function cleanMuscles(v) {
 
 function effectiveProfile(p) {
   if (!p) return null;
-  return {
+  const eff = {
     goal: p.goal || '', experience: p.experience || '',
     daysPerWeek: Number.isInteger(p.daysPerWeek) ? p.daysPerWeek : 3,
     equipment: Array.isArray(p.equipment) ? p.equipment : [],
@@ -160,8 +204,23 @@ function effectiveProfile(p) {
     warmup: !!p.warmup, stretching: !!p.stretching, supersets: !!p.supersets,
     dropsets: !!p.dropsets, warmupSets: !!p.warmupSets,
     restTimer: p.restTimer !== false,
+    restSeconds: REST_SECONDS_OPTIONS.includes(p.restSeconds) ? p.restSeconds : 90,
+    restAutoStart: p.restAutoStart !== false,
+    units: UNIT_OPTIONS.includes(p.units) ? p.units : 'lb',
+    equipmentAccess: ACCESS_OPTIONS.includes(p.equipmentAccess) ? p.equipmentAccess : 'Full gym',
+    trainingDays: cleanWeekdays(p.trainingDays) || [],
+    progressionPace: PACE_OPTIONS.includes(p.progressionPace) ? p.progressionPace : 'Standard',
+    cardioFinisher: CARDIO_OPTIONS.includes(p.cardioFinisher) ? p.cardioFinisher : '',
+    cardioMinutes: Number.isInteger(p.cardioMinutes) ? Math.min(120, Math.max(5, p.cardioMinutes)) : 20,
+    blockedExercises: cleanBlocked(p.blockedExercises) || [],
+    appearance: APPEARANCE_OPTIONS.includes(p.appearance) ? p.appearance : 'Auto',
     source: p.source || 'onboarding',
   };
+  /* The resolved access tags ride along (not a stored field): the
+   * generator reads them instead of the raw equipment list when a
+   * restricting preset is chosen. */
+  eff.equipmentAccessTags = ACCESS_TAGS[eff.equipmentAccess];
+  return eff;
 }
 
 /* Jordan's Gravl "Workout Settings" (from his Gravl screenshots,
@@ -293,14 +352,47 @@ function createWeekWorkouts(store, programId, gen, startOffset, opts = {}) {
   const hist = opts.seedFromHistory ? computeExerciseHistory(store) : null;
   const n = gen.days.length;
   const ids = [];
+  /* Training days (Settings): when the athlete picked their weekdays,
+   * sessions land on those days — the first on the first chosen day
+   * on/after the start offset, the rest in order across the week.
+   * Without a pick, the classic even spread below stays. */
+  const dayOffsets = [];
+  if (Array.isArray(opts.weekdays) && opts.weekdays.length) {
+    const base = new Date(); base.setDate(base.getDate() + startOffset);
+    const chosen = [...new Set(opts.weekdays)].sort((a, b) => a - b);
+    let cursor = 0;
+    for (let i = 0; i < n; i++) {
+      let add = i === 0 ? 0 : 1;
+      while (!chosen.includes((base.getDay() + cursor + add) % 7)) add++;
+      cursor += add;
+      dayOffsets.push(cursor);
+    }
+  }
   for (let i = 0; i < n; i++) {
     const day = gen.days[i];
-    const offset = startOffset + (n <= 1 ? i * 2 : Math.round((i * 6) / Math.max(1, n - 1)));
+    const offset = startOffset + (dayOffsets.length ? dayOffsets[i] : (n <= 1 ? i * 2 : Math.round((i * 6) / Math.max(1, n - 1))));
     const logged = toLogged(day.exercises);
     if (hist) {
       for (const ex of logged) {
-        const target = ai.progressedTargetFor({ reps: ex.sets[0] ? ex.sets[0].reps : '' }, hist[ex.name]);
+        const target = ai.progressedTargetFor({ reps: ex.sets[0] ? ex.sets[0].reps : '', muscle: ex.muscle }, hist[ex.name], opts.pace);
         if (target) for (const s of ex.sets) s.targetWeight = target;
+      }
+    }
+    /* Warm-up sets (Settings) become real logged sets: the day's
+     * first big lift gets its two ramp sets in front of the work
+     * sets, flagged so History labels them. Runs AFTER the history
+     * seeding above, so the ramp percentages come off the seeded
+     * target. Imports pass no profile: their week stays verbatim. */
+    if (opts.profile && opts.profile.warmupSets) {
+      const first = logged.find(e => e.muscle !== 'Cardio' && e.muscle !== 'Warm-up' && e.muscle !== 'Cool-down');
+      if (first && first.sets.length) {
+        const wu = ai.warmupSetsFor({ reps: first.sets[0].reps, targetWeight: first.sets[0].targetWeight });
+        if (wu.length) {
+          first.sets = [
+            ...wu.map(s => ({ reps: s.reps, targetWeight: s.targetWeight, actualReps: null, actualWeight: null, done: false, setType: 'Warm-up' })),
+            ...first.sets,
+          ];
+        }
       }
     }
     const w = {
@@ -600,6 +692,108 @@ function migrateLegacyOwner() {
   saveUsers(users);
 }
 
+/* ---------- owner account consolidation (one-time, round 3) ----------
+ * Jordan ended up with three accounts in the wild: the original
+ * claim owner (all 75 Gravl workouts), an empty duplicate his phone
+ * context created, and the "merlin-proof" throwaway. His ruling:
+ * "Fix the login and I should only have one." This runs once on
+ * boot — on the volume where the data lives, no passwords or import
+ * secret needed — and is completion-flagged in the data dir
+ * (consolidation-v1.json), so a second boot changes nothing:
+ *   - SURVIVOR: the Gravl claim owner (users.meta.gravlClaimedBy).
+ *     Its username, password hash, history, program, and settings
+ *     are untouched except for fields merged in below.
+ *   - Every other account: anything the survivor LACKS and it HAS is
+ *     merged first, field-level (profile fields; the program only
+ *     when the survivor has none). Survivor wins every conflict.
+ *     History is never copied or overwritten.
+ *   - Then the emptied account is deleted (user record, store,
+ *     sessions), enumerated and logged by username BEFORE removal.
+ *   - SAFETY: a non-survivor holding real history (completed
+ *     workouts, PRs, exercise history) is left completely untouched
+ *     — no merge, no delete — and logged loudly for a human.
+ * The outcome is readable afterwards via GET /api/admin/accounts-summary
+ * (the flag file is echoed there) — the deploy-time proof surface. */
+const CONSOLIDATION_FLAG = path.join(DATA_DIR, 'consolidation-v1.json');
+const PROFILE_MERGE_FIELDS = [
+  'goal', 'experience', 'daysPerWeek', 'equipment', 'limitations', 'sessionMinutes',
+  'split', 'splitCustom', 'variety', 'setsOptions', 'repRanges', 'repStyle', 'deload',
+  'focusedMuscles', 'excludedMuscles', 'warmup', 'stretching', 'supersets', 'dropsets',
+  'warmupSets', 'restTimer', 'restSeconds', 'restAutoStart', 'units', 'equipmentAccess',
+  'trainingDays', 'progressionPace', 'cardioFinisher', 'cardioMinutes', 'blockedExercises', 'appearance',
+];
+function fieldEmpty(v) {
+  return v === undefined || v === null || v === '' || (Array.isArray(v) && v.length === 0);
+}
+function consolidateOwnerAccounts() {
+  if (fs.existsSync(CONSOLIDATION_FLAG)) return;
+  const users = loadUsers();
+  const survivorKey = users.meta && users.meta.gravlClaimedBy;
+  if (!survivorKey || !users.users[survivorKey]) return; // no claim yet — nothing to consolidate; a later boot can still run it
+  const all = loadAllStores();
+  const survivorStore = Object.assign(emptyStore(), all.accounts[survivorKey] || {});
+  const report = { at: new Date().toISOString(), survivor: users.users[survivorKey].name, merged: [], deleted: [], aborted: [] };
+  let changed = false;
+
+  for (const key of Object.keys(users.users)) {
+    if (key === survivorKey) continue;
+    const name = users.users[key].name;
+    const raw = all.accounts[key];
+    const store = Object.assign(emptyStore(), raw && typeof raw === 'object' ? raw : {});
+    const completed = store.workouts.filter(w => w.status === 'completed').length;
+    const prCount = (store.prs || []).length;
+    const histCount = Object.keys(store.exerciseHistory || {}).length;
+    if (completed > 0 || prCount > 0 || histCount > 0) {
+      console.log(`[consolidation] ABORT "${name}": holds history (${completed} completed workouts, ${prCount} PRs, ${histCount} exercise-history entries) — left completely untouched`);
+      report.aborted.push({ username: name, completed, prs: prCount, exerciseHistory: histCount });
+      continue;
+    }
+    // Merge first: profile fields the survivor lacks.
+    if (store.profile) {
+      if (!survivorStore.profile) {
+        survivorStore.profile = store.profile;
+        report.merged.push({ from: name, field: 'profile (whole)' });
+        console.log(`[consolidation] merged profile (whole) from "${name}" into survivor "${report.survivor}"`);
+      } else {
+        for (const f of PROFILE_MERGE_FIELDS) {
+          if (fieldEmpty(survivorStore.profile[f]) && !fieldEmpty(store.profile[f])) {
+            survivorStore.profile[f] = store.profile[f];
+            report.merged.push({ from: name, field: `profile.${f}` });
+            console.log(`[consolidation] merged profile.${f} from "${name}" into survivor "${report.survivor}"`);
+          }
+        }
+      }
+    }
+    // Merge: the program only if the survivor has none. Its planned/
+    // active sessions come with it (they are not history — completed
+    // ones cannot exist here; the abort above fired on those).
+    if ((!survivorStore.programs || !survivorStore.programs.length) && store.programs && store.programs.length) {
+      survivorStore.programs = store.programs;
+      const movable = store.workouts.filter(w => w.status === 'planned' || w.status === 'active');
+      if (movable.length) survivorStore.workouts = [...survivorStore.workouts, ...movable];
+      for (const w of movable) survivorStore.nextId.workout = Math.max(survivorStore.nextId.workout || 1, w.id + 1);
+      for (const p of store.programs) survivorStore.nextId.program = Math.max(survivorStore.nextId.program || 1, p.id + 1);
+      report.merged.push({ from: name, field: `program (${store.programs.length})` });
+      console.log(`[consolidation] merged program from "${name}" into survivor "${report.survivor}"`);
+    }
+    // Delete: user record, store, sessions — logged before removal.
+    console.log(`[consolidation] deleting account "${name}" (key ${key}): ${store.workouts.length} workouts (0 completed), profile ${store.profile ? 'yes' : 'no'}, programs ${(store.programs || []).length} — merged what the survivor lacked, removing the rest`);
+    delete users.users[key];
+    if (all.accounts[key]) delete all.accounts[key];
+    destroyUserSessions(key);
+    report.deleted.push({ username: name });
+    changed = true;
+  }
+
+  if (changed) {
+    all.accounts[survivorKey] = survivorStore;
+    writeJson(STORES_FILE, all);
+    saveUsers(users);
+  }
+  writeJson(CONSOLIDATION_FLAG, report);
+  console.log(`[consolidation] done — survivor "${report.survivor}"; merged ${report.merged.length} item(s); deleted ${report.deleted.length} account(s); aborted ${report.aborted.length}`);
+}
+
 /* ---------- pages ------------------------------------------------------ */
 /* The app shell is never cached: HTML, JS, and CSS go out no-store so a
  * deploy reaches the installed phone app on its next open — a cached
@@ -675,7 +869,7 @@ app.post('/api/auth/login', (req, res) => {
   const users = loadUsers();
   const key = usernameKey(username);
   const rec = users.users[key];
-  if (!rec) return res.status(401).json({ error: 'no account with that username' });
+  if (!rec) return res.status(401).json({ error: 'No account with that username — if you already have an account, it is under your original username.' });
   if (typeof password !== 'string' || !verifyPassword(password, rec)) {
     return res.status(401).json({ error: 'wrong password' });
   }
@@ -766,7 +960,13 @@ async function installProgram(store, gen, source) {
     createdAt: new Date().toISOString(),
   };
   store.programs.push(prog);
-  createWeekWorkouts(store, prog.id, gen, 0, { seedFromHistory: true });
+  const effP = effectiveProfile(store.profile);
+  createWeekWorkouts(store, prog.id, gen, 0, {
+    seedFromHistory: true,
+    profile: effP,
+    weekdays: weekdayNums(effP),
+    pace: effP ? effP.progressionPace : undefined,
+  });
   return prog;
 }
 
@@ -808,6 +1008,16 @@ app.post('/api/onboarding', requireAuth, async (req, res) => {
     warmup: !!genProfile.warmup, stretching: !!genProfile.stretching, supersets: !!genProfile.supersets,
     dropsets: !!genProfile.dropsets, warmupSets: !!genProfile.warmupSets,
     restTimer: genProfile.restTimer !== false,
+    restSeconds: prev ? prev.restSeconds : 90,
+    restAutoStart: prev ? prev.restAutoStart : true,
+    units: prev ? prev.units : 'lb',
+    equipmentAccess: prev ? prev.equipmentAccess : 'Full gym',
+    trainingDays: prev ? prev.trainingDays : [],
+    progressionPace: prev ? prev.progressionPace : 'Standard',
+    cardioFinisher: prev ? prev.cardioFinisher : '',
+    cardioMinutes: prev ? prev.cardioMinutes : 20,
+    blockedExercises: prev ? prev.blockedExercises : [],
+    appearance: prev ? prev.appearance : 'Auto',
     source: (store.profile && store.profile.source) || 'onboarding',
     createdAt: (store.profile && store.profile.createdAt) || now, updatedAt: now,
     settingsV2: true,
@@ -864,6 +1074,21 @@ function parseSettings(b, current) {
   const excludedRaw = b.excludedMuscles === undefined ? current.excludedMuscles : cleanMuscles(b.excludedMuscles);
   if (setsOptions === null || repRanges === null || focusedRaw === null || excludedRaw === null) return null;
   const bool = (val, cur) => (val === undefined ? cur : !!val);
+  const units = pick(b.units, UNIT_OPTIONS, current.units);
+  const equipmentAccess = pick(b.equipmentAccess, ACCESS_OPTIONS, current.equipmentAccess);
+  const progressionPace = pick(b.progressionPace, PACE_OPTIONS, current.progressionPace);
+  const appearance = pick(b.appearance, APPEARANCE_OPTIONS, current.appearance);
+  const restSeconds = b.restSeconds === undefined ? current.restSeconds
+    : (REST_SECONDS_OPTIONS.includes(b.restSeconds) ? b.restSeconds : undefined);
+  const cardioFinisher = b.cardioFinisher === undefined ? current.cardioFinisher
+    : (b.cardioFinisher === '' || CARDIO_OPTIONS.includes(b.cardioFinisher) ? b.cardioFinisher : undefined);
+  const cardioMinutes = b.cardioMinutes === undefined ? current.cardioMinutes
+    : (Number.isInteger(b.cardioMinutes) ? Math.min(120, Math.max(5, b.cardioMinutes)) : undefined);
+  const trainingDays = b.trainingDays === undefined ? current.trainingDays : cleanWeekdays(b.trainingDays);
+  const blockedExercises = b.blockedExercises === undefined ? current.blockedExercises : cleanBlocked(b.blockedExercises);
+  if (units === undefined || equipmentAccess === undefined || progressionPace === undefined || appearance === undefined
+    || restSeconds === undefined || cardioFinisher === undefined || cardioMinutes === undefined
+    || trainingDays === null || blockedExercises === null) return null;
   return {
     goal: b.goal, experience: b.experience, daysPerWeek: b.daysPerWeek,
     equipment: b.equipment, limitations: b.limitations, sessionMinutes: b.sessionMinutes,
@@ -874,6 +1099,9 @@ function parseSettings(b, current) {
     warmup: bool(b.warmup, current.warmup), stretching: bool(b.stretching, current.stretching),
     supersets: bool(b.supersets, current.supersets), dropsets: bool(b.dropsets, current.dropsets),
     warmupSets: bool(b.warmupSets, current.warmupSets), restTimer: bool(b.restTimer, current.restTimer),
+    restSeconds, restAutoStart: bool(b.restAutoStart, current.restAutoStart),
+    units, equipmentAccess, trainingDays, progressionPace,
+    cardioFinisher, cardioMinutes, blockedExercises, appearance,
   };
 }
 
@@ -882,6 +1110,10 @@ function generationSignature(p) {
     p.goal, p.experience, p.daysPerWeek, [...p.equipment].sort(), p.limitations, p.sessionMinutes,
     p.split, p.splitCustom, p.variety, p.setsOptions, p.repRanges, p.repStyle, p.deload,
     p.focusedMuscles, p.excludedMuscles, p.warmup, p.stretching, p.supersets, p.dropsets, p.warmupSets,
+    // Round-3 fields that change what generation produces. NOT here
+    // (display/session-only, saving them must not rebuild the week):
+    // units, restSeconds, restAutoStart, appearance.
+    p.equipmentAccess, p.trainingDays, p.progressionPace, p.cardioFinisher, p.cardioMinutes, p.blockedExercises,
   ]);
 }
 
@@ -955,10 +1187,16 @@ app.post('/api/workouts/:id/complete', requireAuth, async (req, res) => {
     if (prog) {
       const days = safeParse(prog.structureJson, []);
       if (days.length) {
+        const effP = effectiveProfile(store.profile);
         createWeekWorkouts(store, prog.id, {
           name: prog.name, summary: prog.summary, rationale: prog.rationale,
           weeklySplit: prog.weeklySplit, progressionRule: prog.progressionRule, days,
-        }, 1, { seedFromHistory: true });
+        }, 1, {
+          seedFromHistory: true,
+          profile: effP,
+          weekdays: weekdayNums(effP),
+          pace: effP ? effP.progressionPace : undefined,
+        });
         next = store.workouts.filter(w => w.status === 'planned').sort((a, b) => a.id - b.id)[0] || null;
       }
     }
@@ -1111,7 +1349,9 @@ function editExerciseList(list, edit, logged) {
     const out = [];
     for (const ex of list) {
       const renamed = renameByStem(String(ex.name || ''), edit.matchName, edit.stem);
-      const nx = renamed ? { ...ex, name: renamed } : ex;
+      // A rename that would land ON a blocked exercise doesn't happen:
+      // the never-program list outranks even an explicit swap.
+      const nx = renamed && !(edit.blocked && edit.blocked.has(renamed.toLowerCase())) ? { ...ex, name: renamed } : ex;
       const key = String(nx.name || '').toLowerCase();
       if (seen.has(key)) continue; // a rename landed on an exercise already there — one copy is enough
       seen.add(key);
@@ -1138,6 +1378,18 @@ function applyProgramEdit(store, edit) {
   const zero = { exercises: 0, days: 0, workouts: 0 };
   const prog = activeProgram(store);
   if (!prog) return { applied: false, counts: zero, summary: 'No program exists yet, so there was nothing to edit.' };
+  /* The never-program list (Workout Settings) outranks coach edits:
+   * an add of a blocked exercise is refused in plain words, and a
+   * rename that would land on one is skipped (editExerciseList). */
+  const effProf = effectiveProfile(store.profile);
+  const blocked = new Set((effProf ? effProf.blockedExercises : []).map(n => n.toLowerCase()));
+  if (edit.kind === 'add_exercise' && blocked.has(String(edit.exercise.name || '').toLowerCase())) {
+    return {
+      applied: false, counts: zero,
+      summary: `${edit.exercise.name} is on your never-program list, so I didn't add it. Take it off the list in Workout Settings if you want it back.`,
+    };
+  }
+  if (blocked.size) edit = { ...edit, blocked };
   const days = safeParse(prog.structureJson, []);
   let total = 0, daysHit = 0;
   const newDays = days.map(d => {
@@ -1264,6 +1516,40 @@ app.post('/api/admin/coach-edit', (req, res) => {
   res.json({ ok: true, ...outcome });
 });
 
+/* The consolidation's proof surface: account usernames with
+ * data-level counts only — no password hashes, no workout content.
+ * Gated to the IMPORT_SECRET or the claim owner's own session (this
+ * enumerates usernames, so a random signed-in user doesn't qualify).
+ * Lets an outside check verify "exactly one Jordan account, history
+ * intact, merlin-proof gone" after a deploy without signing in as
+ * anyone. */
+app.get('/api/admin/accounts-summary', (req, res) => {
+  const secretOk = !!IMPORT_SECRET && req.get('x-import-secret') === IMPORT_SECRET;
+  const key = sessionUserKey(req);
+  const claimOk = !!key && loadUsers().meta.gravlClaimedBy === key;
+  if (!secretOk && !claimOk) return res.status(401).json({ error: 'not authorized' });
+  const users = loadUsers();
+  const all = loadAllStores();
+  const accounts = Object.keys(users.users).map(k => {
+    const s = Object.assign(emptyStore(), all.accounts[k] || {});
+    const completed = s.workouts.filter(w => w.status === 'completed');
+    const setsLogged = completed.reduce(
+      (n, w) => n + safeParse(w.exercisesJson, []).reduce((m, e) => m + ((e.sets || []).length), 0), 0);
+    return {
+      username: users.users[k].name,
+      claimOwner: k === users.meta.gravlClaimedBy,
+      workoutsTotal: s.workouts.length,
+      workoutsCompleted: completed.length,
+      setsLogged,
+      exercisesInHistory: Object.keys(s.exerciseHistory || {}).length,
+      prs: (s.prs || []).length,
+      hasProfile: !!s.profile,
+      hasProgram: (s.programs || []).length > 0,
+    };
+  });
+  res.json({ accounts, consolidation: readJson(CONSOLIDATION_FLAG, null) });
+});
+
 app.post('/api/coach/apply', requireAuth, (req, res) => {
   const store = loadStore(req.userKey);
   const msg = store.coachMessages.find(m => m.id === Number((req.body || {}).messageId));
@@ -1302,9 +1588,10 @@ app.post('/api/substitutions', requireAuth, async (req, res) => {
       exerciseName: b.exerciseName,
       muscle: typeof b.muscle === 'string' ? b.muscle : '',
       reason: b.reason,
-      equipment: eff ? eff.equipment : [],
+      equipment: eff ? (eff.equipmentAccessTags || eff.equipment) : [],
       limitations: eff ? eff.limitations : '',
       excludedMuscles: eff ? eff.excludedMuscles : [],
+      blockedExercises: eff ? eff.blockedExercises : [],
       experience: eff ? eff.experience : 'intermediate',
     });
     res.json({ alternatives: result.alternatives, source: result.source });
@@ -1701,6 +1988,7 @@ app.get('/sw.js', (req, res) => {
 });
 
 migrateLegacyOwner();
+consolidateOwnerAccounts();
 
 app.listen(PORT, () => {
   const s = ai.aiStatus();

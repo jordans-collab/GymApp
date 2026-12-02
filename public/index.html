@@ -12,6 +12,16 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
 <title>Workout</title>
+<script>
+  /* Appearance (Workout Settings): apply this device's theme choice
+   * before first paint so a pinned Light/Dark never flashes the
+   * other theme. Auto = no attribute; the media query decides. */
+  try {
+    var t = localStorage.getItem('wo_appearance');
+    if (t === 'Light') document.documentElement.setAttribute('data-theme', 'light');
+    else if (t === 'Dark') document.documentElement.setAttribute('data-theme', 'dark');
+  } catch (e) { /* private mode — Auto it is */ }
+</script>
 <link rel="stylesheet" href="/styles.css">
 </head>
 <body>

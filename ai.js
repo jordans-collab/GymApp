@@ -238,12 +238,53 @@ const EXTRA_LIBRARY = [
   { name: 'Stationary Bike', muscle: 'Cardio', equipment: ['Machines'], sets: 1, reps: '20 min', restSeconds: 0, cue: 'Steady aerobic effort — you could speak in short sentences.' },
   { name: 'Rowing Machine', muscle: 'Cardio', equipment: ['Machines'], sets: 1, reps: '20 min', restSeconds: 0, cue: 'Legs, hips, then arms on the pull; reverse the order on the way back.' },
   { name: 'Stair Climber', muscle: 'Cardio', equipment: ['Machines'], sets: 1, reps: '20 min', restSeconds: 0, cue: 'Full steps, tall posture, light touch on the rails only for balance.' },
+  { name: 'Elliptical', muscle: 'Cardio', equipment: ['Machines'], sets: 1, reps: '20 min', restSeconds: 0, cue: 'Steady rhythm — tall posture, full foot on the pedals, breathe easy.' },
 ];
 
 function equipmentOk(ex, equipment) {
   if (!ex.equipment.length) return true; // bodyweight
   if (!equipment.length) return true;    // "full gym" — nothing recorded
   return ex.equipment.some(tag => equipment.includes(tag));
+}
+
+/* ---------- round-3 settings: access, blocklist, warm-ups ---------- */
+
+/* Equipment access presets (Workout Settings) → the equipment tags
+ * generation may use. The server resolves the same mapping and
+ * injects it as profile.equipmentAccessTags; the preset table here
+ * is the fallback for direct callers. null = no restriction (the
+ * athlete's own equipment list, or full gym when that's empty). */
+const ACCESS_PRESETS = {
+  'Full gym': null,
+  'Dumbbells + bodyweight': ['Dumbbells', 'Bench', 'Resistance bands'],
+  'Home minimal': ['Dumbbells', 'Resistance bands'],
+};
+function accessTags(profile) {
+  if (!profile) return null;
+  if (Array.isArray(profile.equipmentAccessTags)) return profile.equipmentAccessTags;
+  const preset = ACCESS_PRESETS[profile.equipmentAccess];
+  return preset === undefined ? null : preset;
+}
+function effectiveEquipment(profile) {
+  const tags = accessTags(profile);
+  return tags || (profile && profile.equipment) || [];
+}
+function equipmentLine(profile) {
+  const tags = accessTags(profile);
+  if (tags) return `${profile.equipmentAccess} — ${tags.join(', ') || 'bodyweight only'}`;
+  const eq = (profile && profile.equipment) || [];
+  return eq.length ? eq.join(', ') : 'Full gym';
+}
+
+/* The athlete's never-program list (Workout Settings). Matched on
+ * exact exercise names, case-insensitive — the list is built from
+ * the library picker, so names are canonical. */
+function blockedNames(profile) {
+  const list = profile && Array.isArray(profile.blockedExercises) ? profile.blockedExercises : [];
+  return new Set(list.map(n => String(n).toLowerCase()));
+}
+function isBlocked(name, blocked) {
+  return !!blocked && blocked.has(String(name || '').toLowerCase());
 }
 
 function avoidByLimitation(ex, limitations) {
@@ -262,7 +303,7 @@ function pickExercises(muscles, equipment, limitations, count, opts = {}) {
   const out = [];
   for (const m of muscles) {
     if (excluded.includes(m)) continue;
-    let candidates = LIBRARY.filter(e => e.muscle === m && !excluded.includes(e.muscle) && equipmentOk(e, equipment) && !avoidByLimitation(e, limitations));
+    let candidates = LIBRARY.filter(e => e.muscle === m && !excluded.includes(e.muscle) && equipmentOk(e, equipment) && !avoidByLimitation(e, limitations) && !(opts.blocked && opts.blocked.has(e.name.toLowerCase())));
     // Variety: rotate where the pick starts inside each muscle group, so
     // a "Varied" athlete sees different exercises across days instead of
     // always the first ones in the library. "Consistent" never rotates.
@@ -299,6 +340,28 @@ function toPlanned(ex, goal, scheme = {}) {
     restSeconds: ex.restSeconds,
     notes,
   };
+}
+
+/* Warm-up sets for the day's first big lift (Workout Settings:
+ * warm-up sets ON — round 3 made them real sets, not a note): two
+ * ramp sets at about 50% and 75% of the first work set's weight,
+ * reps stepping down toward the work scheme. Only when the target
+ * is a plain number of pounds — an effort cue ("RPE 7") gets no
+ * invented weights, so it gets no ramp sets. The planned shape is
+ * { reps, targetWeight, warmup: true }; the server turns these into
+ * logged sets flagged setType "Warm-up" when it builds the week. */
+function warmupSetsFor(planned) {
+  const m = String((planned && planned.targetWeight) || '').match(/^\s*([\d.]+)\s*lb\s*$/i);
+  if (!m) return [];
+  const w = parseFloat(m[1]);
+  if (!(w > 0)) return [];
+  const top = repTop(planned.reps) || 8;
+  const r1 = Math.max(1, Math.round((w * 0.5) / 2.5) * 2.5);
+  const r2 = Math.max(1, Math.round((w * 0.75) / 2.5) * 2.5);
+  return [
+    { reps: String(Math.min(10, top + 2)), targetWeight: `${r1} lb`, warmup: true },
+    { reps: String(Math.max(1, top - 2)), targetWeight: `${r2} lb`, warmup: true },
+  ];
 }
 
 /* ---------- fallback: template program ---------- */
@@ -448,23 +511,64 @@ function structureMatches(program, plan) {
  * built-in template, extras dropped. Exercises survive untouched —
  * only the structure is non-negotiable. */
 function normalizeProgram(program, profile, history) {
+  if (!program || !Array.isArray(program.days)) return program;
   const plan = splitDayPlan(profile);
-  if (!plan || !program || !Array.isArray(program.days)) return program;
-  const remaining = program.days.slice();
+  let result = program;
+  if (plan) {
+    const remaining = program.days.slice();
+    let template = null;
+    const days = plan.map(want => {
+      let idx = remaining.findIndex(d => normTitle(d.title) === normTitle(want.title));
+      if (idx < 0) idx = remaining.findIndex(d => normTitle(d.title).includes(normTitle(want.title)) || normTitle(want.title).includes(normTitle(d.title)));
+      if (idx < 0) idx = remaining.length ? 0 : -1;
+      if (idx < 0) {
+        if (!template) template = templateProgram(profile, history || null);
+        const fill = template.days.find(d => normTitle(d.title) === normTitle(want.title)) || template.days[0];
+        return { label: want.label, title: want.title, focus: want.focus, exercises: fill ? fill.exercises : [] };
+      }
+      const day = remaining.splice(idx, 1)[0];
+      return { ...day, label: want.label, title: want.title, focus: want.focus };
+    });
+    result = { ...program, days, weeklySplit: plan.map(d => d.title).join(' · ') };
+  }
+  return enforceSettingsOnDays(result, profile, history);
+}
+
+/* Settings the MODEL can quietly ignore get enforced here, on any
+ * program that comes back — the athlete's blocklist and cardio
+ * finisher are not requests. A blocked exercise is swapped for the
+ * fallback generator's pick for that day (same slot, same muscle
+ * when the library has one that fits and isn't already in the day);
+ * when nothing fits, the slot is dropped rather than filled with
+ * the blocked lift. The finisher is appended when the setting is on
+ * and the day doesn't already carry it. */
+function enforceSettingsOnDays(program, profile, history) {
+  const blocked = blockedNames(profile);
+  const finisher = profile && profile.cardioFinisher
+    ? EXTRA_LIBRARY.find(e => e.name === profile.cardioFinisher) : null;
+  if (!blocked.size && !finisher) return program;
   let template = null;
-  const days = plan.map(want => {
-    let idx = remaining.findIndex(d => normTitle(d.title) === normTitle(want.title));
-    if (idx < 0) idx = remaining.findIndex(d => normTitle(d.title).includes(normTitle(want.title)) || normTitle(want.title).includes(normTitle(d.title)));
-    if (idx < 0) idx = remaining.length ? 0 : -1;
-    if (idx < 0) {
-      if (!template) template = templateProgram(profile, history || null);
-      const fill = template.days.find(d => normTitle(d.title) === normTitle(want.title)) || template.days[0];
-      return { label: want.label, title: want.title, focus: want.focus, exercises: fill ? fill.exercises : [] };
+  const days = program.days.map(day => {
+    let exercises = Array.isArray(day.exercises) ? day.exercises.slice() : [];
+    if (blocked.size) {
+      exercises = exercises.map(ex => {
+        if (!isBlocked(ex.name, blocked)) return ex;
+        if (!template) template = templateProgram(profile, history || null);
+        const tDay = template.days.find(d => normTitle(d.title) === normTitle(day.title)) || template.days[0];
+        const alt = tDay && tDay.exercises.find(c => c.muscle === ex.muscle && !isBlocked(c.name, blocked) && !exercises.some(o => o.name === c.name));
+        return alt ? { ...alt } : null;
+      }).filter(Boolean);
     }
-    const day = remaining.splice(idx, 1)[0];
-    return { ...day, label: want.label, title: want.title, focus: want.focus };
+    if (finisher && !exercises.some(e => e.name === finisher.name)) {
+      exercises.push({
+        name: finisher.name, muscle: 'Cardio', sets: 1, reps: `${profile.cardioMinutes || 20} min`,
+        targetWeight: 'Steady effort', restSeconds: 0,
+        notes: `Finisher — ${profile.cardioMinutes || 20} minutes, steady effort.`,
+      });
+    }
+    return { ...day, exercises };
   });
-  return { ...program, days, weeklySplit: plan.map(d => d.title).join(' · ') };
+  return { ...program, days };
 }
 
 const WARMUP_ENTRY = {
@@ -493,18 +597,20 @@ function templateProgram(profile, history = null) {
   const daysWanted = Math.min(6, Math.max(2, profile.daysPerWeek || 3));
   const focused = profile.focusedMuscles || [];
   const excluded = profile.excludedMuscles || [];
+  const equip = effectiveEquipment(profile);
+  const blocked = blockedNames(profile);
   const rotate = profile.variety === 'Varied' ? null : profile.variety === 'Balanced' ? 1 : 0;
   const days = splitDays(profile.split, daysWanted, profile).map((d, di) => {
     // Focused muscles pick first (their slots are guaranteed before the
     // cap) and lead the session order; excluded muscles never appear.
     const ordered = [...d.muscles.filter(m => focused.includes(m)), ...d.muscles.filter(m => !focused.includes(m))];
     const dayRotate = rotate === null ? di * 2 + 1 : rotate * di;
-    const picked = pickExercises(ordered, profile.equipment, profile.limitations, 5, { excluded, rotate: dayRotate });
+    const picked = pickExercises(ordered, equip, profile.limitations, 5, { excluded, rotate: dayRotate, blocked });
     // A focused muscle in this day earns one extra exercise when the
     // library + equipment can supply one that isn't already in.
     for (const m of focused) {
       if (!d.muscles.includes(m) || excluded.includes(m)) continue;
-      const extra = pickExercises([m], profile.equipment, profile.limitations, 99, { excluded, rotate: dayRotate })
+      const extra = pickExercises([m], equip, profile.limitations, 99, { excluded, rotate: dayRotate, blocked })
         .find(e => !picked.some(p => p.name === e.name));
       if (extra) picked.push(extra);
     }
@@ -522,8 +628,13 @@ function templateProgram(profile, history = null) {
       }
       return planned;
     });
-    if (profile.warmupSets && main.length) {
-      main[0] = { ...main[0], notes: `${main[0].notes} Add 2 light ramp-up warm-up sets before your first work set.` };
+    if (profile.warmupSets) {
+      // Real ramp sets ride on the first lift as data (round 3) — the
+      // server expands them into logged warm-up sets when it builds
+      // the week. A note alone was the old behavior; sets are what
+      // the athlete actually logs against.
+      const wi = main.findIndex(e => !isBlocked(e.name, blocked));
+      if (wi >= 0) main[wi] = { ...main[wi], warmupSets: warmupSetsFor(main[wi]) };
     }
     if (profile.supersets) {
       for (let i = 0; i + 1 < main.length; i += 2) {
@@ -537,18 +648,32 @@ function templateProgram(profile, history = null) {
     }
     const exercises = [...main];
     if (profile.warmup) exercises.unshift({ ...WARMUP_ENTRY });
+    /* Cardio finisher default (Workout Settings): every training day
+     * ends with the athlete's chosen finisher when it's switched on. */
+    if (profile.cardioFinisher) {
+      const c = EXTRA_LIBRARY.find(e => e.name === profile.cardioFinisher);
+      if (c) {
+        exercises.push({
+          name: c.name, muscle: 'Cardio', sets: 1, reps: `${profile.cardioMinutes || 20} min`,
+          targetWeight: 'Steady effort', restSeconds: 0,
+          notes: `Finisher — ${profile.cardioMinutes || 20} minutes, steady effort.`,
+        });
+      }
+    }
     if (profile.stretching) exercises.push({ ...STRETCH_ENTRY });
     return { label: d.label, title: d.title, focus: d.focus, exercises };
   });
   const splitNames = days.map(d => d.title).join(' · ');
   const splitNote = profile.split && profile.split !== 'Auto' ? ` Built on your chosen split: ${profile.split}.` : '';
+  const accessNote = profile.equipmentAccess && profile.equipmentAccess !== 'Full gym'
+    ? ` Built for your access setting — ${profile.equipmentAccess.toLowerCase()} only.` : '';
   const deloadRule = profile.deload && profile.deload !== 'None'
     ? ` Deload ${profile.deload.toLowerCase()}: in a deload week, halve your sets and drop loads about 40% — recover on purpose.`
     : '';
   return {
     name: `${profile.goal} — ${daysWanted}-Day Starter`,
     summary: `A ${daysWanted}-day weekly split built from a built-in template, matched to your equipment.`,
-    rationale: `This program came from the app's built-in starter template (the AI engine is not connected yet — it needs a model key on the server). The split, exercise picks, and starting efforts are matched to your goal, experience, equipment, and limitations, and the per-workout progression rules still adapt your next session from what you log.${splitNote}${seededFromHistory ? ` Starting target weights for ${seededFromHistory} exercise${seededFromHistory === 1 ? '' : 's'} come straight from your logged history — your last top set on each of those lifts.` : ''}`,
+    rationale: `This program came from the app's built-in starter template (the AI engine is not connected yet — it needs a model key on the server). The split, exercise picks, and starting efforts are matched to your goal, experience, equipment, and limitations, and the per-workout progression rules still adapt your next session from what you log.${splitNote}${accessNote}${seededFromHistory ? ` Starting target weights for ${seededFromHistory} exercise${seededFromHistory === 1 ? '' : 's'} come straight from your logged history — your last top set on each of those lifts.` : ''}`,
     weeklySplit: splitNames,
     progressionRule: `When you complete every set of an exercise at the top of its rep range, the next session bumps the target slightly. When you miss most sets, it holds or eases off. One good session at a time.${deloadRule}`,
     days,
@@ -566,7 +691,7 @@ function repTop(reps) {
   return parts.length ? parts[parts.length - 1] : null;
 }
 
-function ruleAdaptation({ completedWorkout, perfText, nextPlanned }) {
+function ruleAdaptation({ completedWorkout, perfText, nextPlanned, profile }) {
   // Index the completed session's per-exercise performance from the
   // logged structure the server passes in `perfByExercise`.
   const perf = completedWorkout.perfByExercise || {};
@@ -580,7 +705,7 @@ function ruleAdaptation({ completedWorkout, perfText, nextPlanned }) {
     const beatAll = p.doneSets === p.totalSets && top !== null && p.minReps !== null && p.minReps >= top;
     const missedMost = p.doneSets < Math.ceil(p.totalSets / 2);
     if (beatAll) {
-      const bumped = Math.round((w + (w >= 100 ? 5 : 2.5)) * 10) / 10;
+      const bumped = Math.round((w + paceStepFor(ex, profile && profile.progressionPace, w)) * 10) / 10;
       changes.push({ exercise: ex.name, change: `Target up to ${bumped} lb`, reason: 'You hit every set at the top of the rep range last time.' });
       return { ...ex, targetWeight: `${bumped} lb` };
     }
@@ -604,7 +729,21 @@ function ruleAdaptation({ completedWorkout, perfText, nextPlanned }) {
  * NEXT time that day comes around (not just the next day in line).
  * Returns a "NNN lb" string, or null when there is no usable
  * history for the exercise. */
-function progressedTargetFor(ex, hist) {
+/* Progression pace (Workout Settings) — the step added to a target
+ * after a session where every set was done at the top of the range.
+ * Lower-body lifts step bigger than upper-body ones. "Standard" is
+ * the app's original rule exactly (so a 95 lb bench still goes to
+ * 97.5); Conservative flattens it; Aggressive raises it. The full
+ * mapping is documented in BUILD-NOTES.md (round 3). */
+const LOWER_BODY_MUSCLES = ['Quads', 'Hamstrings', 'Glutes', 'Calves'];
+function paceStepFor(ex, pace, w) {
+  const lower = LOWER_BODY_MUSCLES.includes(ex && ex.muscle);
+  if (pace === 'Conservative') return lower ? 5 : 2.5;
+  if (pace === 'Aggressive') return lower ? (w >= 200 ? 15 : 10) : (w >= 100 ? 7.5 : 5);
+  return lower ? (w >= 200 ? 10 : 5) : (w >= 100 ? 5 : 2.5); // Standard
+}
+
+function progressedTargetFor(ex, hist, pace) {
   if (!hist || !(hist.lastTopWeight > 0)) return null;
   const w = hist.lastTopWeight;
   const lastSets = Array.isArray(hist.lastSets) ? hist.lastSets : [];
@@ -615,7 +754,7 @@ function progressedTargetFor(ex, hist) {
     : (lastSets.length ? Math.min(...lastSets.map(s => (typeof s.reps === 'number' ? s.reps : 0))) : null);
   const top = repTop(ex && ex.reps);
   if (total > 0 && done === total && top !== null && minReps !== null && minReps >= top) {
-    return `${Math.round((w + (w >= 100 ? 5 : 2.5)) * 10) / 10} lb`;
+    return `${Math.round((w + paceStepFor(ex, pace, w)) * 10) / 10} lb`;
   }
   if (total > 0 && done < Math.ceil(total / 2)) {
     return `${Math.round(w * 0.9 * 10) / 10} lb`;
@@ -625,10 +764,11 @@ function progressedTargetFor(ex, hist) {
 
 /* ---------- fallback: library substitutions ---------- */
 
-function librarySubstitutions({ exerciseName, muscle, equipment, limitations, excludedMuscles }) {
+function librarySubstitutions({ exerciseName, muscle, equipment, limitations, excludedMuscles, blockedExercises }) {
   const excluded = excludedMuscles || [];
+  const blocked = new Set((blockedExercises || []).map(n => String(n).toLowerCase()));
   const alts = LIBRARY
-    .filter(e => e.muscle === muscle && e.name !== exerciseName && !excluded.includes(e.muscle) && equipmentOk(e, equipment) && !avoidByLimitation(e, limitations))
+    .filter(e => e.muscle === muscle && e.name !== exerciseName && !excluded.includes(e.muscle) && equipmentOk(e, equipment) && !avoidByLimitation(e, limitations) && !blocked.has(e.name.toLowerCase()))
     .slice(0, 3)
     .map(e => ({
       name: e.name,
@@ -709,6 +849,10 @@ function settingsBlock(profile) {
     `- Deload: ${profile.deload || 'None'}${profile.deload && profile.deload !== 'None' ? ' — state the deload cadence in the progression rule' : ''}`,
     `- Focused muscles (bias extra volume toward these, program them first in their sessions): ${(profile.focusedMuscles || []).join(', ') || 'none'}`,
     `- Excluded muscles (program NOTHING for these): ${(profile.excludedMuscles || []).join(', ') || 'none'}`,
+    profile.equipmentAccess && profile.equipmentAccess !== 'Full gym' ? `- Equipment access: ${profile.equipmentAccess} — program ONLY exercises that fit that access` : '',
+    (profile.blockedExercises && profile.blockedExercises.length) ? `- NEVER program these exercises (the athlete's blocklist): ${profile.blockedExercises.join(', ')}` : '',
+    profile.cardioFinisher ? `- End every training day with a cardio finisher: ${profile.cardioFinisher} for ${profile.cardioMinutes || 20} minutes` : '',
+    profile.units === 'kg' ? '- The athlete logs in kilograms: express every target weight in kg' : '',
     structure ? `- Structure: ${structure}` : '',
   ].filter(Boolean).join('\n');
 }
@@ -730,7 +874,7 @@ ATHLETE
 - Goal: ${profile.goal}
 - Experience: ${profile.experience}
 - Days per week: ${profile.daysPerWeek}
-- Equipment: ${(profile.equipment || []).join(', ') || 'Full gym'}
+- Equipment: ${equipmentLine(profile)}
 - Limitations: ${profile.limitations || 'None'}
 - Session length: about ${profile.sessionMinutes} minutes${steer}${history}
 
@@ -744,7 +888,7 @@ ONBOARDING
 - Primary goal: ${profile.goal}
 - Experience level: ${profile.experience}
 - Training days per week: ${profile.daysPerWeek}
-- Available equipment: ${(profile.equipment || []).length ? profile.equipment.join(', ') : 'Full gym'}
+- Available equipment: ${equipmentLine(profile)}
 - Injuries / limitations / things to avoid: ${profile.limitations || 'None reported'}
 - Session length available: about ${profile.sessionMinutes} minutes
 
@@ -785,7 +929,7 @@ async function adaptNextSession(input) {
   const { profile, completedWorkout, perfText, nextWorkout, nextPlanned } = input;
   const prompt = `You are an expert strength coach adapting the NEXT session based on what the athlete actually did.
 
-ATHLETE: goal ${profile?.goal ?? 'general fitness'}, experience ${profile?.experience ?? 'intermediate'}, limitations: ${profile?.limitations || 'none'}, focused muscles: ${(profile?.focusedMuscles || []).join(', ') || 'none'}, excluded muscles (never program these): ${(profile?.excludedMuscles || []).join(', ') || 'none'}.
+ATHLETE: goal ${profile?.goal ?? 'general fitness'}, experience ${profile?.experience ?? 'intermediate'}, limitations: ${profile?.limitations || 'none'}, focused muscles: ${(profile?.focusedMuscles || []).join(', ') || 'none'}, excluded muscles (never program these): ${(profile?.excludedMuscles || []).join(', ') || 'none'}, blocked exercises (never program these): ${(profile?.blockedExercises || []).join(', ') || 'none'}.
 
 JUST COMPLETED — "${completedWorkout.title}" (${completedWorkout.focus})
 ${perfText}
@@ -799,14 +943,17 @@ Adapt the next session: if the athlete beat targets (all sets done at/above targ
     /* A model answer that drops or replaces most of the planned
      * session is worse than the rules — validate before trusting it:
      * the full list must come back, covering at least half of the
-     * planned exercises by name. */
+     * planned exercises by name. Blocked exercises are stripped
+     * first: the athlete's never-program list outranks the model. */
     const plannedNames = new Set((nextPlanned || []).map(e => e.name));
-    const list = adaptation && Array.isArray(adaptation.nextExercises) ? adaptation.nextExercises : [];
+    const rawList = adaptation && Array.isArray(adaptation.nextExercises) ? adaptation.nextExercises : [];
+    const blockedAdapt = blockedNames(profile);
+    const list = blockedAdapt.size ? rawList.filter(e => !isBlocked(e.name, blockedAdapt)) : rawList;
     const covered = list.filter(e => plannedNames.has(e.name)).length;
     if (!list.length || covered < Math.ceil(plannedNames.size / 2)) {
       return { source: 'fallback', adaptation: ruleAdaptation(input) };
     }
-    return { source: 'ai', adaptation };
+    return { source: 'ai', adaptation: { ...adaptation, nextExercises: list } };
   } catch {
     /* Timeout or provider error: the progression rules still adapt
      * the session, so finishing a workout never hangs or loses the
@@ -829,7 +976,7 @@ async function coachReply(input) {
   const prompt = `You are the athlete's personal AI coach inside their workout app. Be direct, knowledgeable, and brief — a few short paragraphs max, plain language, no hype.
 
 ATHLETE: goal ${profile?.goal ?? '—'}, experience ${profile?.experience ?? '—'}, equipment ${((profile && profile.equipment) || []).join(', ') || 'full gym'}, limitations: ${profile?.limitations || 'none reported'}.
-SETTINGS: ${profile ? `split ${profile.split || 'Auto'}, trains ${profile.daysPerWeek ?? '—'}x/week for about ${profile.sessionMinutes ?? '—'} min, variety ${profile.variety || 'Consistent'}, sets per exercise ${(profile.setsOptions && profile.setsOptions.length) ? profile.setsOptions.join('/') : "coach's choice"}, rep ranges ${(profile.repRanges && profile.repRanges.length) ? profile.repRanges.join(', ') : "coach's choice"}, rep style ${profile.repStyle || 'Standard'}, deload ${profile.deload || 'None'}, focused muscles: ${(profile.focusedMuscles || []).join(', ') || 'none'}, excluded muscles: ${(profile.excludedMuscles || []).join(', ') || 'none'}, warmup ${profile.warmup ? 'on' : 'off'}, stretching ${profile.stretching ? 'on' : 'off'}, supersets ${profile.supersets ? 'on' : 'off'}, dropsets ${profile.dropsets ? 'on' : 'off'}, warmup sets ${profile.warmupSets ? 'on' : 'off'}` : 'none saved yet'}.
+SETTINGS: ${profile ? `split ${profile.split || 'Auto'}, trains ${profile.daysPerWeek ?? '—'}x/week for about ${profile.sessionMinutes ?? '—'} min, variety ${profile.variety || 'Consistent'}, sets per exercise ${(profile.setsOptions && profile.setsOptions.length) ? profile.setsOptions.join('/') : "coach's choice"}, rep ranges ${(profile.repRanges && profile.repRanges.length) ? profile.repRanges.join(', ') : "coach's choice"}, rep style ${profile.repStyle || 'Standard'}, deload ${profile.deload || 'None'}, focused muscles: ${(profile.focusedMuscles || []).join(', ') || 'none'}, excluded muscles: ${(profile.excludedMuscles || []).join(', ') || 'none'}, warmup ${profile.warmup ? 'on' : 'off'}, stretching ${profile.stretching ? 'on' : 'off'}, supersets ${profile.supersets ? 'on' : 'off'}, dropsets ${profile.dropsets ? 'on' : 'off'}, warmup sets ${profile.warmupSets ? 'on' : 'off'}, units ${profile.units || 'lb'}, progression pace ${profile.progressionPace || 'Standard'}, cardio finisher ${profile.cardioFinisher ? `${profile.cardioFinisher} ${profile.cardioMinutes || 20} min` : 'off'}, blocked exercises: ${(profile.blockedExercises || []).join(', ') || 'none'}` : 'none saved yet'}.
 PROGRAM: ${program ? `${program.name} — ${program.weeklySplit}. Why it's built this way: ${program.rationale}` : 'none yet'}
 NEXT WORKOUT: ${targetDesc}
 RECENT COMPLETED WORKOUTS: ${recentDoneText || 'none yet'}
@@ -838,6 +985,7 @@ CONVERSATION SO FAR
 ${convoText}
 
 RULES
+- BLOCKLIST — the athlete has blocked these exercises: ${(profile?.blockedExercises || []).join(', ') || 'none'}. Never program, suggest, or add any of them. If the athlete asks for one by name, decline in plain words and offer the closest allowed alternative instead.
 - If the athlete only asks a question (why an exercise, how progression works, form, etc.), answer it and set actionType "none" with an empty updatedExercises list and edit null.
 - PROGRAM EDITS — if they ask to change the program itself, everywhere and from now on, the app applies it immediately (no Apply tap). Return the structured edit and set actionType "none" with an empty updatedExercises list:
   - Remove/replace a whole class of exercises across the whole program (e.g. "remove all barbell exercises and replace them with smith machine exercises", "no more dumbbell work — use cables"): edit { "kind": "replace_all", "matchName": the equipment word in the current exercise names, lower case (e.g. "barbell"), "stem": the replacement name stem (e.g. "Smith Machine") }. "Barbell Bench Press" becomes "Smith Machine Bench Press" — sets, reps, and target weights carry over.
@@ -848,22 +996,35 @@ RULES
 - Never diagnose an injury. If pain sounds serious (sharp, joint, radiating, numbness), tell them to stop and see a professional, and still offer the gentler adjusted session.
 - For updatedExercises entries use fields: name, muscle, sets (number), reps (string), targetWeight (string), restSeconds (number), notes (short cue).`;
   const result = await completeJson(prompt, COACH_SHAPE);
+  /* The blocklist outranks the model here too: a suggestion carrying
+   * a blocked exercise loses it (an emptied suggestion degrades to
+   * conversation), and a structured add of a blocked exercise is
+   * dropped before the server ever sees it. */
+  const blockedCoach = blockedNames(profile);
+  let updated = Array.isArray(result.updatedExercises) ? result.updatedExercises : [];
+  if (blockedCoach.size) updated = updated.filter(e => !isBlocked(e.name, blockedCoach));
+  let actionType = ['none', 'adjust_today', 'substitute'].includes(result.actionType) ? result.actionType : 'none';
+  if (blockedCoach.size && actionType !== 'none' && !updated.length) actionType = 'none';
+  let edit = sanitizeCoachEdit(result.edit);
+  if (edit && edit.kind === 'add_exercise' && isBlocked(edit.exercise.name, blockedCoach)) edit = null;
   return {
     source: 'ai',
     reply: typeof result.reply === 'string' ? result.reply : '',
-    actionType: ['none', 'adjust_today', 'substitute'].includes(result.actionType) ? result.actionType : 'none',
-    updatedExercises: Array.isArray(result.updatedExercises) ? result.updatedExercises : [],
-    edit: sanitizeCoachEdit(result.edit),
+    actionType,
+    updatedExercises: updated,
+    edit,
   };
 }
 
 async function substitutions(input) {
   if (!provider()) return { source: 'fallback', alternatives: librarySubstitutions(input) };
   const prompt = `An athlete needs substitutes for "${input.exerciseName}"${input.muscle ? ` (targets: ${input.muscle})` : ''}. Reason: ${input.reason}.
-Their available equipment: ${(input.equipment || []).join(', ') || 'full gym'}. Limitations: ${input.limitations || 'none'}. Excluded muscles (never suggest these): ${(input.excludedMuscles || []).join(', ') || 'none'}. Experience: ${input.experience ?? 'intermediate'}.
+Their available equipment: ${(input.equipment || []).join(', ') || 'full gym'}. Limitations: ${input.limitations || 'none'}. Excluded muscles (never suggest these): ${(input.excludedMuscles || []).join(', ') || 'none'}. Blocked exercises (never suggest these): ${(input.blockedExercises || []).join(', ') || 'none'}. Experience: ${input.experience ?? 'intermediate'}.
 Give exactly 3 alternatives that hit the same muscles, only use their equipment, and respect their limitations. For each: why it works as a replacement, sets, a reps range, and one short form cue.`;
   const result = await completeJson(prompt, SUB_SHAPE);
-  return { source: 'ai', alternatives: result.alternatives || [] };
+  const blockedSub = new Set(((input && input.blockedExercises) || []).map(n => String(n).toLowerCase()));
+  const alternatives = (result.alternatives || []).filter(a => !blockedSub.has(String((a && a.name) || '').toLowerCase()));
+  return { source: 'ai', alternatives };
 }
 
-module.exports = { aiStatus, generateProgram, adaptNextSession, coachReply, substitutions, LIBRARY, EXTRA_LIBRARY, progressedTargetFor, splitDayPlan, sanitizeCoachEdit };
+module.exports = { aiStatus, generateProgram, adaptNextSession, coachReply, substitutions, LIBRARY, EXTRA_LIBRARY, progressedTargetFor, splitDayPlan, sanitizeCoachEdit, warmupSetsFor, paceStepFor, effectiveEquipment, equipmentLine, blockedNames, isBlocked, enforceSettingsOnDays };

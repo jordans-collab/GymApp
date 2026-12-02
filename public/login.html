@@ -12,6 +12,14 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
 <title>Sign In — Workout</title>
+<script>
+  /* Same pre-paint theme as the app shell (Appearance setting). */
+  try {
+    var t = localStorage.getItem('wo_appearance');
+    if (t === 'Light') document.documentElement.setAttribute('data-theme', 'light');
+    else if (t === 'Dark') document.documentElement.setAttribute('data-theme', 'dark');
+  } catch (e) { /* private mode — Auto it is */ }
+</script>
 <link rel="stylesheet" href="/styles.css">
 </head>
 <body>

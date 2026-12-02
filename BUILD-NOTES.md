@@ -306,3 +306,150 @@ incline" — nothing changed; (3) "the workout history is gone";
 - All testing on throwaway DATA_DIRs/accounts. Jordan's live data
   was not touched; the only live call was a read-only
   GET /api/auth/status.
+
+## 2026-12-01 (night) — Round 3: one account, working better, more settings
+
+Jordan's orders, in his order: "Fix the login and I should only
+have one" (21:54), the wrong-account trap made unmissable (21:53),
+then "I need the workout app working better with more settings"
+(21:51). One release, built on verified master 6c244d15.
+
+### 1) Owner account consolidation (the top item) + login fix
+
+- **One-time server-side migration on boot** (`consolidateOwnerAccounts`
+  in server.js), completion-flagged at `DATA_DIR/consolidation-v1.json`;
+  a second boot changes nothing (the flag is the report: survivor,
+  merged fields, deleted usernames, aborts). Runs where /data lives —
+  no passwords, no IMPORT_SECRET needed.
+- **Survivor = the Gravl claim owner** (users.meta.gravlClaimedBy).
+  Username, password hash, history, program, settings untouched
+  except merged-in fields.
+- **Merge before delete, field-level:** for every other account, any
+  profile field the survivor LACKS and the other HAS is copied over
+  (survivor wins conflicts; the program only when the survivor has
+  none, with its planned/active sessions). Every merged field is
+  logged server-side. History is never copied or overwritten.
+- **Delete after merge:** user record + account store + sessions,
+  enumerated and logged by username BEFORE removal.
+- **Safety abort:** a non-survivor holding history (completed
+  workouts, PRs, or exercise-history entries) is left completely
+  untouched — no merge, no delete — and logged loudly
+  (`[consolidation] ABORT …`) and recorded in the flag.
+- **Proof surface:** `GET /api/admin/accounts-summary` (IMPORT_SECRET
+  header, or the claim owner's own session) returns usernames with
+  counts only — workouts total/completed, sets logged in completed
+  workouts, exercise-history size, PRs, hasProfile/hasProgram — plus
+  the consolidation report. No hashes, no workout content.
+- **Login fix:** sign-in with an unknown username returns, in plain
+  words, "No account with that username — if you already have an
+  account, it is under your original username." (The server already
+  refused to auto-create on login; the message now says what
+  happened and what to do.) Account creation stays the explicit
+  "Create account" action on the login page; multi-user sign-up is
+  unchanged for genuinely new people.
+- **Wrong-account warning is now the safety net:** when an account
+  has no completed workouts while the claim lives elsewhere, BOTH
+  Today (top of the screen, with a Sign out button) and History say
+  "Your history is on your other account — sign out and sign in with
+  your original username to see it." The bootstrap condition is
+  unchanged (round-2 tests pin it).
+
+### 2) Part A — working better
+
+- **Tap feedback:** a `withBusy` helper (disable + working label +
+  "Didn't go through — tap to retry" on failure) now drives Start /
+  Skip / coach Apply; the substitution swapper reports failures in
+  words instead of swallowing them; settings save, onboarding build,
+  regenerate, and finish already had busy states and keep them.
+- **Generation + coach failures:** round-1 deadlines/fallbacks kept;
+  a failed coach send now shows a plain-words notice WITH a Retry
+  button and keeps the draft in the box. Never a spinner forever,
+  never a blank.
+- **Logging resilience:** every session change is written to a local
+  draft (`localStorage wo_draft_<workoutId>`) BEFORE the server save
+  is attempted; the save state is visible ("Saving…" / "Saved ✓" /
+  "Couldn't reach the server — your sets are saved on this phone and
+  will sync when you're back"); failed flushes retry on the next
+  change and on the browser's `online` event; on open, a draft
+  holding MORE logged work than the server copy is adopted and
+  re-synced; the draft clears when the workout finishes.
+- **Speed:** first paint is a skeleton of the Today screen instead
+  of a blank/"Loading…" void while the bootstrap lands.
+
+### 3) Part B — settings → effect map (all under Program → Workout Settings)
+
+Every setting is per-account, server-persisted via POST /api/profile,
+and wired to a behavior. Settings that change generation are in the
+generation signature (saving them rebuilds the planned week);
+display/session-only ones (units, rest duration/auto-start,
+appearance) are NOT, so saving them never rebuilds the week.
+
+| Setting | Effect |
+|---|---|
+| Units lb/kg | Display + input conversion at the glass. Weights stay stored in lb; kg mode converts every shown weight (set inputs, targets, History, PRs, share text) and converts typed input back to lb before saving. |
+| Training days (which weekdays) | New weeks schedule their sessions onto the chosen weekdays, in order. Empty = the classic even spread. |
+| Equipment access (Full gym / Dumbbells + bodyweight / Home minimal) | Generation (fallback picker AND the model prompt) only picks lifts whose equipment fits the preset tags; quick-swap substitutions respect it too. Overrides the free-form equipment list when a limited preset is chosen. |
+| Rest timer duration (60/90/120/180s) + auto-start | The rest timer opens at the chosen duration; auto-start off = it opens paused (Resume starts it). |
+| Warm-up sets on/off | When on, the day's first big lift gets two real ramp sets (~50% / ~75% of the working weight, flagged setType "Warm-up") in front of its work sets. Computed from the (history-seeded) working weight; an effort-cue target with no known weight gets none — no invented weights. |
+| Progression pace | Scales the week-rollover step (below). |
+| Cardio finisher (type + minutes) | When on, every generated training day ends with the chosen finisher pre-added; model programs get it appended by the settings enforcer too. |
+| Exercise blocklist ("Never program these") | Fallback generation never picks them; model programs have them swapped out (or the slot dropped) by the enforcer; substitution lists (fallback AND model) exclude them; structured coach adds naming one are refused, and renames landing on one are skipped; the coach prompt carries the list as a hard rule. |
+| Focused / excluded muscles | Moved to the TOP of Settings with one-line explanations ("Muscles you want MORE of…" / "Muscles to leave alone…"). Behavior unchanged (they already drove generation). |
+| Appearance Light/Dark/Auto (default Auto) | Pins or follows the theme via `<html data-theme>`, applied pre-paint from a per-device mirror and re-applied from the account setting at bootstrap. Auto = the original follow-the-phone behavior. |
+
+**Progression pace mapping** (the step added after a session where
+every set was completed at the top of the rep range; a mostly-missed
+session still backs off ×0.9 regardless of pace):
+
+| Pace | Upper body (<100 lb / ≥100 lb) | Lower body (<200 lb / ≥200 lb) |
+|---|---|---|
+| Conservative | +2.5 / +2.5 | +5 / +5 |
+| Standard | +2.5 / +5 | +5 / +10 |
+| Aggressive | +5 / +7.5 | +10 / +15 |
+
+Standard reproduces the pre-round-3 rule exactly on upper-body lifts
+(95 lb bench → 97.5), so nothing changes for anyone who never
+touches the setting. Lower body = Quads, Hamstrings, Glutes, Calves.
+The same step drives the post-workout adaptation bump.
+
+**Migration safety:** the profile write path carries every round-3
+field through onboarding regeneration, and Jordan's saved values
+(Push/Pull/Legs, General Fitness, Advanced, Consistent, 45 min,
+sets [3,4,5], reps [8-12, 12-15], deload None, supersets ON, rest
+timer ON) round-trip unchanged — proven in the suite on the
+consolidated survivor, including an unrelated save afterwards.
+
+### Proof (tests/round3-verify.mjs, 70 checks, ALL GREEN; smoke 191/191; fix-verify 33/33; round2-verify 48/48)
+
+- Consolidation on a seeded 3-account volume (real Gravl CSV):
+  before = claim owner (75 completed) + onboarded duplicate holding
+  one stray setting (focused: Chest) + merlin-proof. After one boot:
+  exactly ONE account (the claim owner), 75 sessions / 1,373 sets /
+  128 exercises intact, focusedMuscles merged in and read back,
+  both other usernames in the report's deleted list, survivor signs
+  in with its own password, deleted duplicate gets 401, unknown
+  username gets the plain-words message, a fresh account signs up /
+  signs in / deletes itself, and a second boot leaves the flag file
+  byte-identical.
+- Safety abort on a second volume: a non-survivor with one completed
+  workout is NOT deleted, is recorded under `aborted`, and still
+  signs in with its history untouched.
+- Settings effects, each flipped and regenerated on test accounts:
+  training days land Mon/Wed/Fri only; Home minimal output contains
+  only Dumbbell/band/bodyweight lifts; warm-up sets appear (2 ramp
+  sets on the first big lift) and disappear with the toggle; the
+  rower finisher pre-adds at 15 min to every session and removes
+  cleanly; a generated lift vanishes from program + week when
+  blocked; substitutions exclude blocked lifts; three accounts at
+  three paces roll a beaten 200 lb bench to 205 / 202.5 / 207.5 lb;
+  units/rest/appearance save with `regenerated: false` and read back.
+- Model path (stub): a program containing a blocked lift is rebuilt
+  without it; a structured coach add of it never lands; model
+  substitutions lose it; both prompts carry the blocklist rule.
+- Client: the served bundle carries the draft/busy/skeleton/banner/
+  theme wiring; the units converters and draft helpers are extracted
+  from the served file and executed (225 lb ⇄ 102.1 kg round-trip,
+  draft write/read/clear, logged-data ranking).
+- All testing on throwaway DATA_DIRs/accounts. Jordan's live data
+  was not touched; the consolidation runs on the live volume at
+  deploy time and is verified there via the accounts-summary surface.

@@ -1,6 +1,9 @@
 /* Workout — styles ported from the Space's theme.css + Tailwind classes.
- * Same variables, same light/dark behavior (follows the phone), same
- * Barlow / Barlow Condensed type. */
+ * Same variables, same Barlow / Barlow Condensed type. Theme behavior
+ * (round 3): the Appearance setting — Auto follows the phone (the
+ * original behavior), Light/Dark pin it via <html data-theme>, set
+ * pre-paint by an inline script in index.html/login.html and kept in
+ * step by the client. */
 @import url('https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700&family=Barlow:wght@400;500;600;700&display=swap');
 
 :root {
@@ -16,8 +19,10 @@
   --accent-ink: #14161a;
   --hot: #e8490f;
 }
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
     --bg: #111314;
     --surface: #1b1e20;
     --surface2: #26292c;
@@ -29,6 +34,21 @@
     --hot: #ff5a1f;
   }
 }
+:root[data-theme="dark"] {
+  --bg: #111314;
+  --surface: #1b1e20;
+  --surface2: #26292c;
+  --text: #f2f1ea;
+  --dim: #a3a8ad;
+  --border: #33373b;
+  --accent: #b8e62e;
+  --accent-ink: #14161a;
+  --hot: #ff5a1f;
+}
+
+/* Loading skeleton (first paint while the bootstrap lands). */
+.skel { background: var(--surface2); border-radius: 10px; animation: skel-pulse 1.2s ease-in-out infinite alternate; }
+@keyframes skel-pulse { from { opacity: 0.55; } to { opacity: 1; } }
 
 * { box-sizing: border-box; }
 html, body { margin: 0; padding: 0; }

@@ -108,6 +108,109 @@ function setsDone(w) {
   return { done, total };
 }
 
+/* ---------- units (Workout Settings) ----------
+ * Weights are stored in pounds everywhere (server, history, PRs).
+ * The units setting is display + input conversion at the glass:
+ * kg mode shows kilograms and converts what the athlete types back
+ * to pounds before anything is saved. */
+const LB_PER_KG = 2.2046226218;
+function unit() {
+  const p = state.data && state.data.profile;
+  return p && p.units === 'kg' ? 'kg' : 'lb';
+}
+function round1(n) { return Math.round(n * 10) / 10; }
+function dispW(lb) {
+  if (lb === null || lb === undefined || lb === '') return lb;
+  const n = Number(lb);
+  if (!Number.isFinite(n)) return lb;
+  return unit() === 'kg' ? round1(n / LB_PER_KG) : n;
+}
+function toLb(x) {
+  const n = Number(x);
+  if (!Number.isFinite(n)) return x;
+  return unit() === 'kg' ? Math.round(n * LB_PER_KG * 10) / 10 : n;
+}
+/* Convert a "225 lb" target string for display; effort cues and
+ * anything else pass through untouched. */
+function convTarget(t) {
+  if (typeof t !== 'string' || unit() !== 'kg') return t;
+  const m = t.match(/^(\d+(?:\.\d+)?)\s*lb$/i);
+  return m ? `${round1(parseFloat(m[1]) / LB_PER_KG)} kg` : t;
+}
+/* Convert a displayed target back to the stored pounds form when it
+ * is a plain number or "N kg"; effort cues pass through as typed. */
+function unconvTarget(t) {
+  const s = String(t ?? '').trim();
+  if (unit() !== 'kg') return s;
+  const m = s.match(/^(\d+(?:\.\d+)?)\s*(kg)?$/i);
+  return m ? `${Math.round(parseFloat(m[1]) * LB_PER_KG * 10) / 10} lb` : s;
+}
+
+/* ---------- appearance (Workout Settings; default Auto) ---------- */
+function applyAppearance(mode) {
+  const m = ['Auto', 'Light', 'Dark'].includes(mode) ? mode : 'Auto';
+  state.appearance = m;
+  try { localStorage.setItem('wo_appearance', m); } catch { /* private mode */ }
+  if (m === 'Auto') document.documentElement.removeAttribute('data-theme');
+  else document.documentElement.setAttribute('data-theme', m.toLowerCase());
+}
+
+/* ---------- tap feedback ----------
+ * Every action that can take a moment gets a visible working state:
+ * the button disables, says what it's doing, and on failure comes
+ * back with "Didn't go through — tap to retry" instead of a silent
+ * dead tap. fn runs the action; on success the caller usually
+ * re-renders, so the button state rarely needs restoring. */
+async function withBusy(btn, busyLabel, fn) {
+  if (!btn || btn.disabled) return;
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = busyLabel;
+  try {
+    await fn();
+  } catch (e) {
+    btn.disabled = false;
+    btn.textContent = "Didn't go through — tap to retry";
+    setTimeout(() => { if (btn.isConnected && btn.textContent.startsWith("Didn't")) btn.textContent = orig; }, 4000);
+    throw e;
+  }
+}
+
+/* ---------- local drafts (logging resilience) ----------
+ * A session's exercises are mirrored to localStorage the moment they
+ * change — before the server save is even attempted — so a dropped
+ * connection, a refresh, or a killed app can never eat a logged set.
+ * On open, a draft carrying MORE logged work than the server copy is
+ * adopted and re-synced; the draft clears once the workout finishes. */
+function draftKey(id) { return `wo_draft_${id}`; }
+function readDraft(id) {
+  try {
+    const raw = localStorage.getItem(draftKey(id));
+    if (!raw) return null;
+    const v = JSON.parse(raw);
+    return Array.isArray(v) ? v : null;
+  } catch { return null; }
+}
+function writeDraft(id, exs) {
+  try { localStorage.setItem(draftKey(id), JSON.stringify(exs)); } catch { /* quota/private mode */ }
+}
+function clearDraft(id) {
+  try { localStorage.removeItem(draftKey(id)); } catch { /* ignore */ }
+}
+function loggedDataCount(exs) {
+  let n = 0;
+  for (const ex of exs || []) for (const s of ex.sets || []) {
+    if (s.done) n += 3;
+    if (s.actualReps !== null && s.actualReps !== undefined) n += 1;
+    if (s.actualWeight !== null && s.actualWeight !== undefined) n += 1;
+  }
+  return n;
+}
+/* Pending server flushes, keyed by workout id; the 'online' listener
+ * below re-runs them when the connection comes back. */
+const draftFlushers = new Map();
+window.addEventListener('online', () => { for (const fn of draftFlushers.values()) fn(); });
+
 /* ---------- share a finished workout ---------- */
 // Pure text builder (no DOM): the summary Jordan sends by text or
 // posts online. info = { title, dateLabel, exercises, durationSec }
@@ -115,6 +218,11 @@ function setsDone(w) {
 // ({ exercise, weight, reps }). A set counts as a new PR when the
 // session's top set beats the listed PR (or none is listed yet).
 function buildShareText(info, prs) {
+  /* Display conversion resolves defensively: this builder is kept
+   * pure and is exercised standalone by the smoke suite, where the
+   * units helpers may not be in scope — pounds pass through then. */
+  const dw = typeof dispW === 'function' ? dispW : (x => x);
+  const un = typeof unit === 'function' ? unit() : 'lb';
   const lines = [`💪 ${info.title}${info.dateLabel ? ` — ${info.dateLabel}` : ''}`];
   const prLines = [];
   const exLines = [];
@@ -129,17 +237,17 @@ function buildShareText(info, prs) {
       volume += w * r;
       if (!top || w > top.w || (w === top.w && r > top.r)) top = { w, r };
     }
-    exLines.push(`${ex.name} — ${done.length} set${done.length === 1 ? '' : 's'} · ${top.w > 0 ? `top set ${top.w} lb × ${top.r}` : `best set ${top.r} reps`}`);
+    exLines.push(`${ex.name} — ${done.length} set${done.length === 1 ? '' : 's'} · ${top.w > 0 ? `top set ${dw(top.w)} ${un} × ${top.r}` : `best set ${top.r} reps`}`);
     const pr = (prs || []).find(p => p.exercise === ex.name);
     if (top.w > 0 && (!pr || top.w > pr.weight || (top.w === pr.weight && top.r > (pr.reps ?? 0)))) {
-      prLines.push(`🏆 New PR: ${ex.name} ${top.w} lb × ${top.r}`);
+      prLines.push(`🏆 New PR: ${ex.name} ${dw(top.w)} ${un} × ${top.r}`);
     }
   }
   lines.push(...prLines);
   if (prLines.length) lines.push('');
   lines.push(...exLines);
   const bits = [];
-  if (volume > 0) bits.push(`Total volume ${Math.round(volume).toLocaleString('en-US')} lb`);
+  if (volume > 0) bits.push(`Total volume ${Math.round(dw(volume)).toLocaleString("en-US")} ${un}`);
   if (info.durationSec > 0) {
     const mins = Math.round(info.durationSec / 60);
     bits.push(mins >= 60 ? `${Math.floor(mins / 60)} h ${mins % 60} min` : `${mins} min`);
@@ -298,13 +406,16 @@ function renderOnboarding(root) {
 }
 
 /* ================= Rest timer ================= */
-function showRestTimer(seconds) {
+/* Duration and auto-start come from Workout Settings (Tools). With
+ * auto-start off the timer opens paused — the athlete starts it when
+ * they're actually resting. */
+function showRestTimer(seconds, opts = {}) {
   document.querySelector('.timer')?.remove();
   let left = seconds;
-  let running = true;
+  let running = opts.autoStart !== false;
   const clock = h('p', { class: 'clock tnum' }, '');
   const hint = h('p', { style: 'margin-top:8px;font-size:14px;font-weight:600;color:var(--hot)' }, '');
-  const pauseBtn = h('button', { type: 'button', onclick: () => { running = !running; pauseBtn.textContent = running ? 'Pause' : 'Resume'; } }, 'Pause');
+  const pauseBtn = h('button', { type: 'button', onclick: () => { running = !running; pauseBtn.textContent = running ? 'Pause' : 'Resume'; } }, running ? 'Pause' : 'Resume');
   const box = h('div', { class: 'timer', role: 'dialog', 'aria-label': 'Rest timer' },
     h('div', { class: 'row-between' },
       h('div', {},
@@ -333,6 +444,7 @@ function showSubSheet(workout, exercise, onDone) {
   let reason = REASONS[0];
   let alts = null;
   let error = '';
+  let replaceErr = '';
   let asking = false;
   let replacing = false;
 
@@ -378,16 +490,17 @@ function showSubSheet(workout, exercise, onDone) {
           h('button', {
             type: 'button', class: 'btn-mid', style: 'margin-top:12px;font-size:20px;padding:10px', disabled: replacing,
             onclick: async () => {
-              replacing = true; draw();
+              replacing = true; replaceErr = ''; draw();
               try {
                 await api.replaceExercise({ workoutId: workout.id, oldName: exercise.name, newName: a.name, muscle: a.muscle, sets: a.sets, reps: a.reps, cue: a.cue });
                 close();
                 await refresh();
                 onDone && onDone();
-              } catch { replacing = false; draw(); }
+              } catch (e) { replacing = false; replaceErr = `Couldn't make the swap — ${e.message}. Tap "Use this instead" to retry.`; draw(); }
             },
-          }, 'Use this instead')));
+          }, replacing ? 'Swapping…' : 'Use this instead')));
       }
+      if (replaceErr) list.append(h('p', { class: 'err-text', role: 'alert' }, replaceErr));
       list.append(h('button', { type: 'button', class: 'btn-ghost', onclick: () => { alts = null; draw(); } }, '← Different reason'));
       sheet.append(list);
     }
@@ -489,9 +602,17 @@ function swappedEntry(old, entry) {
 function sessionView(workout, onFinished) {
   const container = h('div', {});
   let exs = parseEx(workout.exercisesJson);
+  /* Logging resilience: a local draft holding MORE logged work than
+   * the server copy means the last session ended mid-sync (dead
+   * connection, killed app). Adopt it — the persist below re-syncs
+   * it to the server right away. */
+  const draft = workout.status === 'active' ? readDraft(workout.id) : null;
+  if (draft && loggedDataCount(draft) > loggedDataCount(exs)) exs = draft;
   const startedAt = Date.now();
   let saveTimer = null;
   let dirty = false;
+  let saveState = ''; // '', 'saving', 'offline', 'saved'
+  const saveNote = h('p', { class: 'dim', 'aria-live': 'polite', style: 'font-size:13px;margin:4px 0 0' }, '');
   const isActive = workout.status === 'active';
   /* Quick edits (job: direct editing of the workout of the day) —
    * swap / add / remove exercises, edit set targets inline, add a
@@ -503,14 +624,33 @@ function sessionView(workout, onFinished) {
   let cardioIncline = '10';
   let cardioSpeed = '';
 
+  function paintSaveNote() {
+    saveNote.textContent =
+      saveState === 'saving' ? 'Saving…'
+      : saveState === 'offline' ? "Couldn't reach the server — your sets are saved on this phone and will sync when you're back."
+      : saveState === 'saved' ? 'Saved ✓'
+      : '';
+  }
+  function flushSave() {
+    dirty = false;
+    saveState = 'saving'; paintSaveNote();
+    api.updateWorkout(workout.id, JSON.stringify(exs)).then(() => {
+      saveState = 'saved'; paintSaveNote();
+      draftFlushers.delete(workout.id);
+    }).catch(() => {
+      // The draft in localStorage still holds every set — nothing is
+      // lost. Retry when the connection returns (the 'online'
+      // listener re-runs registered flushers) or on the next change.
+      saveState = 'offline'; paintSaveNote();
+      draftFlushers.set(workout.id, flushSave);
+    });
+  }
   function persist(next) {
     exs = next;
     dirty = true;
+    writeDraft(workout.id, next); // local first — survives anything
     if (saveTimer) clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => {
-      dirty = false;
-      api.updateWorkout(workout.id, JSON.stringify(next)).catch(() => {});
-    }, 600);
+    saveTimer = setTimeout(flushSave, 600);
   }
 
   function patchExercise(ei, nextEx) {
@@ -540,8 +680,8 @@ function sessionView(workout, onFinished) {
       h('span', { class: 'set-num tnum' }, si + 1),
       h('input', {
         type: 'text', class: 'set-input', 'aria-label': `${ex.name} set ${si + 1} target weight`,
-        value: s.targetWeight ?? '', placeholder: 'Weight / effort',
-        onchange: (e) => patchExercise(ei, { ...ex, sets: ex.sets.map((x, j) => (j === si ? { ...x, targetWeight: e.target.value } : x)) }),
+        value: convTarget(s.targetWeight ?? ''), placeholder: 'Weight / effort',
+        onchange: (e) => patchExercise(ei, { ...ex, sets: ex.sets.map((x, j) => (j === si ? { ...x, targetWeight: unconvTarget(e.target.value) } : x)) }),
       }),
       h('input', {
         type: 'text', class: 'set-input', 'aria-label': `${ex.name} set ${si + 1} target reps`,
@@ -628,6 +768,8 @@ function sessionView(workout, onFinished) {
         type: 'button', class: 'btn-swap', 'aria-pressed': editing,
         onclick: () => { editing = !editing; draw(); },
       }, editing ? 'Done editing' : 'Edit workout')));
+    container.append(saveNote);
+    paintSaveNote();
     const list = h('div', { class: 'stack3', style: 'margin-top:0' });
     exs.forEach((ex, ei) => {
       if (editing) { list.append(editSection(ex, ei)); return; }
@@ -642,16 +784,17 @@ function sessionView(workout, onFinished) {
           }, 'Swap ⇄')),
         ex.notes ? h('p', { class: 'dim', style: 'margin-top:4px;font-size:14px' }, ex.notes) : null,
         h('div', { style: 'margin-top:12px;display:flex;flex-direction:column;gap:8px' },
-          h('div', { class: 'set-head' }, h('span', {}, 'Set'), h('span', {}, 'Weight (lb)'), h('span', {}, 'Reps'), h('span', { style: 'text-align:center' }, 'Done')),
+          h('div', { class: 'set-head' }, h('span', {}, 'Set'), h('span', {}, `Weight (${unit()})`), h('span', {}, 'Reps'), h('span', { style: 'text-align:center' }, 'Done')),
           ex.sets.map((s, si) => {
+            const isWu = s.setType === 'Warm-up';
             const row = h('div', { class: `set-row${s.done ? ' done' : ''}` },
-              h('span', { class: 'set-num tnum' }, si + 1),
+              h('span', { class: 'set-num tnum', title: isWu ? 'Warm-up set' : '' }, isWu ? 'WU' : si + 1),
               h('input', {
                 type: 'number', inputmode: 'decimal', class: 'set-input tnum',
-                'aria-label': `${ex.name} set ${si + 1} weight in pounds`,
-                placeholder: (s.targetWeight || '').replace(/[^0-9.]/g, '') || '—',
-                value: s.actualWeight ?? '', disabled: !isActive,
-                onchange: (e) => patchSet(ei, si, { actualWeight: e.target.value === '' ? null : Number(e.target.value) }),
+                'aria-label': `${ex.name} set ${si + 1} weight in ${unit() === 'kg' ? 'kilograms' : 'pounds'}`,
+                placeholder: (convTarget(s.targetWeight || '') || '').replace(/[^0-9.]/g, '') || '—',
+                value: s.actualWeight === null || s.actualWeight === undefined ? '' : dispW(s.actualWeight), disabled: !isActive,
+                onchange: (e) => patchSet(ei, si, { actualWeight: e.target.value === '' ? null : toLb(e.target.value) }),
               }),
               h('input', {
                 type: 'number', inputmode: 'numeric', class: 'set-input tnum',
@@ -671,7 +814,7 @@ function sessionView(workout, onFinished) {
             return row;
           })),
         h('p', { class: 'dim', style: 'margin-top:8px;padding:0 4px;font-size:12px' },
-          `Target: ${ex.sets[0]?.reps ?? ''} reps @ ${ex.sets[0]?.targetWeight ?? ''} per set`));
+          `Target: ${ex.sets[0]?.reps ?? ''} reps @ ${convTarget(ex.sets[0]?.targetWeight ?? '')} per set`));
       list.append(sec);
     });
     if (editing) list.append(addSection());
@@ -685,11 +828,11 @@ function sessionView(workout, onFinished) {
       actions.append(
         h('button', {
           type: 'button', class: 'btn-big', style: 'margin-top:0',
-          onclick: async (e) => { e.target.disabled = true; try { await api.startWorkout(workout.id); await refresh(); } catch { e.target.disabled = false; } },
+          onclick: (e) => withBusy(e.currentTarget, 'Starting…', async () => { await api.startWorkout(workout.id); await refresh(); }).catch(() => {}),
         }, 'Start workout'),
         h('button', {
           type: 'button', class: 'btn-ghost',
-          onclick: async (e) => { e.target.disabled = true; try { await api.skipWorkout(workout.id); await refresh(); } catch { e.target.disabled = false; } },
+          onclick: (e) => withBusy(e.currentTarget, 'Skipping…', async () => { await api.skipWorkout(workout.id); await refresh(); }).catch(() => {}),
         }, 'Skip this session'));
     }
     if (isActive) {
@@ -701,6 +844,8 @@ function sessionView(workout, onFinished) {
           try {
             if (saveTimer) clearTimeout(saveTimer);
             await api.updateWorkout(workout.id, JSON.stringify(exs));
+            clearDraft(workout.id); // finished — the server copy is the record now
+            draftFlushers.delete(workout.id);
             const durSec = Math.round((Date.now() - startedAt) / 1000);
             const d = await api.completeWorkout(workout.id, durSec);
             state.data = await api.bootstrap();
@@ -725,13 +870,17 @@ function sessionView(workout, onFinished) {
   function patchSet(ei, si, patch, openTimer = false) {
     const next = exs.map((ex, i) => i !== ei ? ex : { ...ex, sets: ex.sets.map((s, j) => j !== si ? s : { ...s, ...patch }) });
     persist(next);
-    // The rest timer is a Settings toggle (Tools → Rest timer).
-    if (openTimer && !(state.data && state.data.profile && state.data.profile.restTimer === false)) {
-      showRestTimer(exs[ei]?.restSeconds ?? 90);
+    // The rest timer is a Settings toggle (Tools → Rest timer); its
+    // duration and auto-start are Settings too.
+    const prof = state.data && state.data.profile;
+    if (openTimer && !(prof && prof.restTimer === false)) {
+      showRestTimer((prof && prof.restSeconds) || exs[ei]?.restSeconds || 90, { autoStart: !(prof && prof.restAutoStart === false) });
     }
     draw();
   }
 
+  // An adopted draft re-syncs to the server on open.
+  if (draft && loggedDataCount(draft) > loggedDataCount(parseEx(workout.exercisesJson))) persist(exs);
   draw();
   return container;
 }
@@ -761,11 +910,8 @@ function coachView(messages) {
         } else {
           bubble.append(h('button', {
             type: 'button', class: 'btn-mid', style: 'margin-top:12px;font-size:20px;padding:10px',
-            onclick: async (e) => {
-              e.target.disabled = true;
-              try { await api.applyCoachSuggestion(m.id); await refresh(); }
-              catch { e.target.disabled = false; }
-            },
+            onclick: (e) => withBusy(e.currentTarget, 'Applying…', async () => { await api.applyCoachSuggestion(m.id); await refresh(); })
+              .catch((err) => { bubble.append(h('p', { class: 'err-text', role: 'alert', style: 'margin-top:8px' }, `Couldn't apply it — ${err.message}`)); }),
           }, `Apply to ${targetTitle || 'next workout'}`));
         }
       }
@@ -783,7 +929,11 @@ function coachView(messages) {
     try { await api.coachSend(t); draft = ''; input.value = ''; await refresh(); }
     catch (e) {
       sending = false; draw();
-      list.append(h('p', { class: 'err-text', role: 'alert' }, `The coach didn't answer — ${e.message}. Try again.`));
+      // Plain-words failure + a real Retry — never a spinner forever,
+      // never a blank. The draft is still in the box either way.
+      list.append(h('div', { role: 'alert', style: 'display:flex;flex-direction:column;gap:8px' },
+        h('p', { class: 'err-text', style: 'margin:0' }, `The coach didn't answer — ${e.message}. Your message is still in the box below.`),
+        h('button', { type: 'button', class: 'btn-mid', style: 'max-width:10rem', onclick: () => send(t) }, 'Retry')));
     }
   }
 
@@ -837,10 +987,29 @@ function workoutSettingsSection(data) {
     warmup: !!pre.warmup, stretching: !!pre.stretching, supersets: !!pre.supersets,
     dropsets: !!pre.dropsets, warmupSets: !!pre.warmupSets,
     restTimer: pre.restTimer !== false,
+    restSeconds: [60, 90, 120, 180].includes(pre.restSeconds) ? pre.restSeconds : 90,
+    restAutoStart: pre.restAutoStart !== false,
+    units: pre.units === 'kg' ? 'kg' : 'lb',
+    equipmentAccess: ['Full gym', 'Dumbbells + bodyweight', 'Home minimal'].includes(pre.equipmentAccess) ? pre.equipmentAccess : 'Full gym',
+    trainingDays: [...(pre.trainingDays || [])],
+    progressionPace: ['Conservative', 'Standard', 'Aggressive'].includes(pre.progressionPace) ? pre.progressionPace : 'Standard',
+    cardioOn: !!pre.cardioFinisher,
+    cardioFinisher: ['Treadmill', 'Stationary Bike', 'Rowing Machine', 'Stair Climber', 'Elliptical'].includes(pre.cardioFinisher) ? pre.cardioFinisher : 'Treadmill',
+    cardioMinutes: pre.cardioMinutes || 20,
+    blocked: [...(pre.blockedExercises || [])],
+    blockQuery: '',
+    lib: null,
+    libErr: '',
+    appearance: ['Auto', 'Light', 'Dark'].includes(pre.appearance) ? pre.appearance : 'Auto',
     error: '',
     pending: false,
   };
   const root = h('div', {});
+  /* The blocklist picker reads the same library as the quick-edit
+   * picker; load it once (cached) and redraw when it lands. */
+  loadExerciseLibrary()
+    .then(lib => { f.lib = lib; draw(); })
+    .catch(() => { f.lib = []; f.libErr = "The exercise list couldn't load — you can still remove entries below."; draw(); });
 
   function draw() {
     const chip = (active, label, fn) => h('button', {
@@ -889,6 +1058,11 @@ function workoutSettingsSection(data) {
             focusedMuscles: f.focused, excludedMuscles: f.excluded,
             warmup: f.warmup, stretching: f.stretching, supersets: f.supersets,
             dropsets: f.dropsets, warmupSets: f.warmupSets, restTimer: f.restTimer,
+            restSeconds: f.restSeconds, restAutoStart: f.restAutoStart,
+            units: f.units, equipmentAccess: f.equipmentAccess, trainingDays: f.trainingDays,
+            progressionPace: f.progressionPace,
+            cardioFinisher: f.cardioOn ? f.cardioFinisher : '', cardioMinutes: f.cardioMinutes,
+            blockedExercises: f.blocked, appearance: f.appearance,
           });
           state.settingsFlash = d.regenerated
             ? 'Saved — your planned week was rebuilt to match. Completed history and PRs are untouched.'
@@ -901,6 +1075,27 @@ function workoutSettingsSection(data) {
         }
       },
     }, f.pending ? 'Saving…' : 'Save settings');
+
+    /* Blocklist search results live in their own box so typing in
+     * the search field doesn't redraw (and defocus) the whole form. */
+    const blockResultsBox = h('div', { class: 'stack3', style: 'margin-top:8px' });
+    function drawBlockResults() {
+      blockResultsBox.replaceChildren();
+      const q = f.blockQuery.trim().toLowerCase();
+      if (!q) return;
+      if (!f.lib) { blockResultsBox.append(h('p', { class: 'dim', style: 'font-size:14px' }, 'Loading the exercise list…')); return; }
+      const hits = f.lib.filter(e => e.name.toLowerCase().includes(q) && !f.blocked.includes(e.name)).slice(0, 8);
+      if (!hits.length) { blockResultsBox.append(h('p', { class: 'dim', style: 'font-size:14px' }, 'No matches.')); return; }
+      for (const e of hits) {
+        blockResultsBox.append(h('div', { class: 'card-sm row-between' },
+          h('span', {}, h('span', { style: 'font-weight:600' }, e.name), h('span', { class: 'dim' }, ` · ${e.muscle}`)),
+          h('button', {
+            type: 'button', class: 'btn-swap', 'aria-label': `Block ${e.name}`,
+            onclick: () => { f.blocked = [...f.blocked, e.name]; draw(); },
+          }, 'Block')));
+      }
+    }
+    drawBlockResults();
 
     root.replaceChildren(...els(
       h('h2', { class: 'h-sec', style: 'margin-top:32px' }, 'Workout Settings'),
@@ -918,6 +1113,21 @@ function workoutSettingsSection(data) {
           type: 'button', class: 'btn-soft',
           onclick: async () => { try { await api.logout(); } catch { /* session gone either way */ } location.href = '/login'; },
         }, 'Sign out')),
+      /* Focus + exclusions sit at the TOP of Settings (round 3):
+       * they're the strongest steering the athlete has, and they
+       * were buried below a dozen other sections. */
+      section('Focused muscles', h('p', { class: 'dim', style: 'font-size:14px' }, 'Muscles you want MORE of — they get extra exercises and lead their sessions.'),
+        h('div', { class: 'chip-row' },
+          MUSCLES_UI.map(m => chip(f.focused.includes(m), m, () => {
+            f.focused = f.focused.includes(m) ? f.focused.filter(x => x !== m) : [...f.focused, m];
+            f.excluded = f.excluded.filter(x => x !== m); draw();
+          })))),
+      section('Excluded muscles', h('p', { class: 'dim', style: 'font-size:14px' }, 'Muscles to leave alone — nothing gets programmed for these, ever.'),
+        h('div', { class: 'chip-row' },
+          MUSCLES_UI.map(m => chip(f.excluded.includes(m), m, () => {
+            f.excluded = f.excluded.includes(m) ? f.excluded.filter(x => x !== m) : [...f.excluded, m];
+            f.focused = f.focused.filter(x => x !== m); draw();
+          })))),
       section('Split', h('div', { class: 'chip-row' },
         SPLITS_UI.map(s => chip(f.split === s, splitLabel(s), () => { f.split = s; draw(); })))),
       f.split === 'Custom' ? h('section', { class: 'section' },
@@ -941,6 +1151,11 @@ function workoutSettingsSection(data) {
           'aria-label': `${d} workouts per week`, 'aria-pressed': f.days === d,
           onclick: () => { f.days = d; draw(); },
         }, d)))),
+      section('Training days', h('p', { class: 'dim', style: 'font-size:14px' }, 'The weekdays your sessions land on. Leave all off and the week spreads out evenly.'),
+        h('div', { class: 'chip-row' },
+          ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map(d => chip(f.trainingDays.includes(d), d, () => {
+            f.trainingDays = f.trainingDays.includes(d) ? f.trainingDays.filter(x => x !== d) : [...f.trainingDays, d]; draw();
+          })))),
       section('Workout duration', h('div', { class: 'chip-row' },
         [45, 60, 75, 90].map(m => h('button', {
           type: 'button', class: `min-btn${f.minutes === m ? ' min-btn-on' : ''}`,
@@ -951,6 +1166,9 @@ function workoutSettingsSection(data) {
         EQUIP.map(e => chip(f.equip.includes(e), e, () => {
           f.equip = f.equip.includes(e) ? f.equip.filter(x => x !== e) : [...f.equip, e]; draw();
         })))),
+      section('Equipment access', h('p', { class: 'dim', style: 'font-size:14px' }, 'Where you train — generation only picks lifts that fit. A limited access overrides the list above.'),
+        h('div', { class: 'chip-row' },
+          ['Full gym', 'Dumbbells + bodyweight', 'Home minimal'].map(a => chip(f.equipmentAccess === a, a, () => { f.equipmentAccess = a; draw(); })))),
       h('section', { class: 'section' },
         h('label', { class: 'h-sec', for: 'sets-options' }, 'Number of sets'),
         h('p', { class: 'dim', style: 'font-size:14px' }, 'The set counts the generator can give an exercise. Blank = coach\'s choice.'),
@@ -971,18 +1189,6 @@ function workoutSettingsSection(data) {
         REP_STYLES_UI.map(r => chip(f.repStyle === r, r, () => { f.repStyle = r; draw(); })))),
       section('Deload periods', h('div', { class: 'chip-row' },
         DELOADS_UI.map(d => chip(f.deload === d, d, () => { f.deload = d; draw(); })))),
-      section('Focused muscles', h('p', { class: 'dim', style: 'font-size:14px' }, 'Extra volume lands on these — they lead their sessions.'),
-        h('div', { class: 'chip-row' },
-          MUSCLES_UI.map(m => chip(f.focused.includes(m), m, () => {
-            f.focused = f.focused.includes(m) ? f.focused.filter(x => x !== m) : [...f.focused, m];
-            f.excluded = f.excluded.filter(x => x !== m); draw();
-          })))),
-      section('Excluded muscles', h('p', { class: 'dim', style: 'font-size:14px' }, 'Nothing gets programmed for these.'),
-        h('div', { class: 'chip-row' },
-          MUSCLES_UI.map(m => chip(f.excluded.includes(m), m, () => {
-            f.excluded = f.excluded.includes(m) ? f.excluded.filter(x => x !== m) : [...f.excluded, m];
-            f.focused = f.focused.filter(x => x !== m); draw();
-          })))),
       h('section', { class: 'section' },
         h('label', { class: 'h-sec', for: 'set-limitations' }, 'Injuries or limitations'),
         h('p', { class: 'dim', style: 'font-size:14px' }, 'Anything the coach should program around.'),
@@ -992,16 +1198,62 @@ function workoutSettingsSection(data) {
           value: f.limitations,
           oninput: (e) => { f.limitations = e.target.value; },
         })),
+      section('Units', h('p', { class: 'dim', style: 'font-size:14px' }, 'Weights show and log in these. Your history converts — nothing is re-entered.'),
+        h('div', { class: 'chip-row' },
+          ['lb', 'kg'].map(u => chip(f.units === u, u === 'lb' ? 'Pounds (lb)' : 'Kilograms (kg)', () => { f.units = u; draw(); })))),
+      section('Progression pace', h('p', { class: 'dim', style: 'font-size:14px' }, 'How much weight gets added when you beat a lift: Conservative +2.5 lb, Standard +5 lb, Aggressive +7.5 lb on upper-body lifts over 100 lb (smaller lifts and lower body scale too).'),
+        h('div', { class: 'chip-row' },
+          ['Conservative', 'Standard', 'Aggressive'].map(p => chip(f.progressionPace === p, p, () => { f.progressionPace = p; draw(); })))),
+      h('section', { class: 'section' },
+        h('h2', { class: 'h-sec' }, 'Cardio finisher'),
+        toggle('Cardio finisher', 'New workouts come with a finisher already added at the end.', 'cardioOn'),
+        f.cardioOn ? h('div', { style: 'margin-top:10px' },
+          h('div', { class: 'chip-row' },
+            ['Treadmill', 'Stationary Bike', 'Rowing Machine', 'Stair Climber', 'Elliptical'].map(c => chip(f.cardioFinisher === c, c, () => { f.cardioFinisher = c; draw(); }))),
+          h('div', { class: 'chip-row', style: 'margin-top:8px' },
+            [10, 15, 20, 30].map(m => h('button', {
+              type: 'button', class: `min-btn${f.cardioMinutes === m ? ' min-btn-on' : ''}`,
+              'aria-label': `${m} minute finisher`, 'aria-pressed': f.cardioMinutes === m,
+              onclick: () => { f.cardioMinutes = m; draw(); },
+            }, `${m} min`)))) : null),
+      h('section', { class: 'section' },
+        h('h2', { class: 'h-sec' }, 'Never program these'),
+        h('p', { class: 'dim', style: 'font-size:14px' }, 'Exercises the coach must never give you — generation skips them, swaps never suggest them, and the coach refuses to add them.'),
+        f.libErr ? h('p', { class: 'err-text', role: 'alert', style: 'margin-top:8px' }, f.libErr) : null,
+        h('input', {
+          class: 'input', style: 'margin-top:8px', placeholder: 'Search exercises to block…',
+          'aria-label': 'Search exercises to block', value: f.blockQuery,
+          oninput: (e) => { f.blockQuery = e.target.value; drawBlockResults(); },
+        }),
+        blockResultsBox,
+        f.blocked.length ? h('div', { class: 'chip-row', style: 'margin-top:10px' },
+          f.blocked.map(n => h('button', {
+            type: 'button', class: 'chip chip-on', 'aria-label': `Remove ${n} from the never-program list`,
+            onclick: () => { f.blocked = f.blocked.filter(x => x !== n); draw(); },
+          }, `${n} ✕`))) : h('p', { class: 'dim', style: 'font-size:14px;margin-top:8px' }, 'Nothing blocked yet.')),
       h('section', { class: 'section' },
         h('h2', { class: 'h-sec' }, 'Workout options'),
         toggle('Warmup', 'Start every workout with a 5-minute warm-up.', 'warmup'),
         toggle('Stretching', 'End every workout with a 5-minute stretch.', 'stretching'),
         toggle('Supersets', 'Pair exercises back-to-back with rest after the pair.', 'supersets'),
         toggle('Dropsets', 'The last exercise of each day finishes with a dropset.', 'dropsets'),
-        toggle('Warmup sets', 'Ramp-up sets noted before the first big lift.', 'warmupSets')),
+        toggle('Warmup sets', 'Two ramp-up sets (about 50% and 75%) are added before the first big lift of each workout.', 'warmupSets')),
       h('section', { class: 'section' },
         h('h2', { class: 'h-sec' }, 'Tools'),
-        toggle('Rest timer', 'Pop the rest timer after each set you check off.', 'restTimer')),
+        toggle('Rest timer', 'Pop the rest timer after each set you check off.', 'restTimer'),
+        f.restTimer ? h('div', { style: 'margin-top:10px' },
+          h('p', { class: 'dim', style: 'font-size:14px;margin-bottom:6px' }, 'Rest length'),
+          h('div', { class: 'chip-row' },
+            [60, 90, 120, 180].map(s => h('button', {
+              type: 'button', class: `min-btn${f.restSeconds === s ? ' min-btn-on' : ''}`,
+              'aria-label': `${s} second rest`, 'aria-pressed': f.restSeconds === s,
+              onclick: () => { f.restSeconds = s; draw(); },
+            }, `${s}s`))),
+          h('div', { style: 'margin-top:6px' },
+            toggle('Auto-start timer', 'The timer starts counting on its own. Off = it opens paused, you start it.', 'restAutoStart'))) : null),
+      section('Appearance', h('p', { class: 'dim', style: 'font-size:14px' }, 'Applies right away, and on this device immediately.'),
+        h('div', { class: 'chip-row' },
+          ['Auto', 'Light', 'Dark'].map(a => chip(f.appearance === a, a, () => { f.appearance = a; applyAppearance(a); draw(); })))),
       f.error ? h('p', { class: 'err-box', role: 'alert' }, f.error) : null,
       f.equip.length === 0 ? h('p', { style: 'text-align:center;font-size:14px;margin-top:12px;color:var(--hot)' },
         'Pick at least one equipment option so the coach knows what you can train with.') : null,
@@ -1040,7 +1292,22 @@ function todayTab(data) {
     h('div', { class: 'stats' },
       h('div', { class: 'stat' }, h('b', { class: 'tnum' }, streak), h('span', {}, 'Day streak')),
       h('div', { class: 'stat' }, h('b', { class: 'tnum' }, doneThisWeek.length), h('span', {}, 'This week')),
-      h('div', { class: 'stat' }, h('b', { class: 'tnum' }, weekVolume >= 1000 ? `${(weekVolume / 1000).toFixed(1)}k` : weekVolume), h('span', {}, 'Lb lifted')))));
+      h('div', { class: 'stat' }, h('b', { class: 'tnum' }, (() => { const v = dispW(weekVolume); return v >= 1000 ? `${(v / 1000).toFixed(1)}k` : v; })()), h('span', {}, unit() === 'kg' ? 'Kg lifted' : 'Lb lifted')))));
+
+  /* Wrong-account safety net (round 3): if this account has logged
+   * nothing while the Gravl history lives on another account, say so
+   * at the TOP of Today — unmissable, from first paint — not buried
+   * on the History tab. The account consolidation is the real fix;
+   * this is the net for anyone who still lands on the wrong one. */
+  if (data.historyHint && data.historyHint.claimedByOther) {
+    frag.append(h('div', { class: 'note-box', role: 'alert', style: 'margin-top:16px;border-color:var(--hot)' },
+      h('p', { style: 'font-size:17px' }, 'Your history is on your other account'),
+      h('p', {}, `This account has no workouts yet, but your ${data.historyHint.claimedWorkouts} logged sessions — your full Gravl history — are on your original account. Sign out and sign in with your original username to see it.`),
+      h('button', {
+        type: 'button', class: 'btn-mid', style: 'margin-top:10px',
+        onclick: async () => { try { await api.logout(); } catch { /* session gone either way */ } location.href = '/login'; },
+      }, 'Sign out')));
+  }
 
   if (state.adaptFlash || state.shareInfo) {
     const af = state.adaptFlash;
@@ -1180,7 +1447,7 @@ function programTab(data) {
         h('ul', { class: 'plain' }, day.exercises.map(e =>
           h('li', { class: 'day-ex' },
             h('span', { class: 'n' }, e.name, h('span', { class: 'm' }, ` · ${e.muscle}`)),
-            h('span', { class: 'r tnum' }, `${e.sets} × ${e.reps} `, h('span', {}, `@ ${e.targetWeight}`)))))));
+            h('span', { class: 'r tnum' }, `${e.sets} × ${e.reps} `, h('span', {}, `@ ${convTarget(e.targetWeight)}`)))))));
     }
     frag.append(list);
   } else {
@@ -1235,14 +1502,14 @@ function historyCard(w) {
       h('h3', { class: 'h-ex' }, w.title),
       h('p', { class: 'dim', style: 'font-size:14px;flex-shrink:0' }, w.completedAt ? new Date(w.completedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }) : '')),
     h('p', { class: 'dim', style: 'margin-top:4px;font-size:14px' },
-      `${sd.done}/${sd.total} sets · ${volumeOf(w).toLocaleString()} lb total volume${best ? ` · Top set: ${best.name} ${best.w} lb × ${best.r}` : ''}`),
+      `${sd.done}/${sd.total} sets · ${Number(dispW(volumeOf(w))).toLocaleString()} ${unit()} total volume${best ? ` · Top set: ${best.name} ${dispW(best.w)} ${unit()} × ${best.r}` : ''}`),
     h('ul', { class: 'plain' }, exs.map(e => {
       const doneSets = e.sets.filter(s => s.done);
       if (!doneSets.length) return h('li', { class: 'dim' }, `${e.name} — skipped`);
       const top = doneSets.reduce((a, b) => ((b.actualWeight ?? 0) > (a.actualWeight ?? 0) ? b : a));
       return h('li', { class: 'day-ex' },
         h('span', { class: 'n' }, e.name),
-        h('span', { class: 'r tnum dim' }, `${doneSets.length} sets · best ${top.actualWeight ?? '—'} lb × ${top.actualReps ?? '—'}`));
+        h('span', { class: 'r tnum dim' }, `${doneSets.length} sets · best ${top.actualWeight === null || top.actualWeight === undefined ? '—' : dispW(top.actualWeight)} ${unit()} × ${top.actualReps ?? '—'}`));
     })),
     h('button', {
       type: 'button', class: 'btn-mid', style: 'margin-top:10px', 'aria-expanded': open,
@@ -1258,7 +1525,7 @@ function historyCard(w) {
         h('p', { style: 'font-weight:600;font-size:14px' }, e.name),
         h('ul', { class: 'plain' }, rows.map(({ s, i }) =>
           h('li', { class: 'dim', style: 'font-size:14px' },
-            `Set ${i + 1}${s.setType && s.setType !== 'Normal' ? ` (${s.setType})` : ''} — ${s.actualReps ?? '—'} reps @ ${s.actualWeight ?? '—'} lb`))));
+            `Set ${i + 1}${s.setType && s.setType !== 'Normal' ? ` (${s.setType})` : ''} — ${s.actualReps ?? '—'} reps @ ${s.actualWeight === null || s.actualWeight === undefined ? '—' : dispW(s.actualWeight)} ${unit()}`))));
     })) : null);
 }
 
@@ -1270,9 +1537,13 @@ function historyTab(data) {
     h('h1', { class: 'h1' }, 'History'));
 
   if (data.historyHint && data.historyHint.claimedByOther) {
-    frag.append(h('div', { class: 'note-box', style: 'margin-top:16px' },
-      h('p', {}, 'Your history is on a different account'),
-      h('p', {}, `${data.historyHint.claimedWorkouts} logged sessions — including your imported Gravl history — live on the account that first signed up and claimed them. This account hasn't logged a workout yet, so there's nothing to show here. Sign out (top right) and sign in with that username, and your full history is right there.`)));
+    frag.append(h('div', { class: 'note-box', role: 'alert', style: 'margin-top:16px;border-color:var(--hot)' },
+      h('p', { style: 'font-size:17px' }, 'Your history is on your other account'),
+      h('p', {}, `Your history is on a different account: ${data.historyHint.claimedWorkouts} logged sessions — including your imported Gravl history — live on the account that first signed up and claimed them. This account hasn't logged a workout yet, so there's nothing to show here. Sign out and sign in with your original username to see it.`),
+      h('button', {
+        type: 'button', class: 'btn-mid', style: 'margin-top:10px',
+        onclick: async () => { try { await api.logout(); } catch { /* session gone either way */ } location.href = '/login'; },
+      }, 'Sign out')));
   }
 
   if (completed.length) {
@@ -1288,7 +1559,7 @@ function historyTab(data) {
       h('div', { class: 'stack' }, data.prs.map(pr =>
         h('div', { class: 'card-sm row-between', style: 'align-items:baseline' },
           h('span', { style: 'font-weight:600' }, pr.exercise),
-          h('span', { class: 'tnum dim' }, `${pr.weight} lb${pr.reps ? ` × ${pr.reps}` : ''}${pr.date ? ` · ${pr.date}` : ''}`))))));
+          h('span', { class: 'tnum dim' }, `${dispW(pr.weight)} ${unit()}${pr.reps ? ` × ${pr.reps}` : ''}${pr.date ? ` · ${pr.date}` : ''}`))))));
   }
 
   if (completed.length === 0) {
@@ -1336,7 +1607,15 @@ function historyTab(data) {
 function render() {
   const data = state.data;
   if (!data) {
-    $app.replaceChildren(h('div', { class: 'center-msg' }, h('p', { class: 'h-ex' }, 'Loading your training…')));
+    /* Skeleton, not a blank screen: the shape of the Today screen
+     * while the bootstrap lands (his real history is 75 workouts —
+     * the first paint must never sit empty for seconds). */
+    $app.replaceChildren(h('div', { class: 'wrap', 'aria-busy': 'true', 'aria-label': 'Loading your training' },
+      h('div', { class: 'skel', style: 'width:38%;height:14px' }),
+      h('div', { class: 'skel', style: 'width:62%;height:34px;margin-top:10px' }),
+      h('div', { class: 'skel', style: 'width:100%;height:120px;margin-top:20px' }),
+      h('div', { class: 'skel', style: 'width:100%;height:120px;margin-top:12px' }),
+      h('p', { class: 'dim', style: 'margin-top:14px;font-size:14px' }, 'Loading your training…')));
     return;
   }
   // No program yet (fresh start) -> onboarding. An imported program
@@ -1378,9 +1657,13 @@ function render() {
 }
 
 (async function init() {
+  /* Appearance first, from this device's mirror — the saved account
+   * setting re-applies after bootstrap and wins any disagreement. */
+  try { applyAppearance(localStorage.getItem('wo_appearance') || 'Auto'); } catch { /* ignore */ }
   render();
   try {
     state.data = await api.bootstrap();
+    if (state.data && state.data.profile && state.data.profile.appearance) applyAppearance(state.data.profile.appearance);
   } catch (e) {
     $app.replaceChildren(h('div', { class: 'center-msg' },
       h('p', { class: 'h-ex' }, "Couldn't load"),
