@@ -364,6 +364,51 @@ function warmupSetsFor(planned) {
   ];
 }
 
+/* ---------- abs finisher (coach-programmed core work) ---------- */
+
+/* The abs finisher pool: the library's four core movements, each
+ * with the harder variation the athlete graduates to. When the
+ * Abs finisher setting is on, every training day ends with 3 of
+ * these (rotated by day, filtered by the athlete's equipment,
+ * limitations, and blocklist) — programmed by the generator,
+ * guaranteed by enforceSettingsOnDays when a model forgets, and
+ * progressed over the weeks by the rule in each entry's notes:
+ * climb the rep range, top it twice running, switch to the harder
+ * variation. Jordan, Dec 4, 2026: "I want abs — get the coach to
+ * help." This is the coach's answer: a standing finisher, not a
+ * one-off ab day. */
+const ABS_POOL = [
+  { name: 'Dead Bug', reps: '8-10', targetWeight: 'Bodyweight', harder: 'Dead Bug with a slow 5-second lower on every rep' },
+  { name: 'Plank', reps: '30-60s', targetWeight: 'Bodyweight', harder: 'Plank with alternating leg lifts' },
+  { name: 'Cable Woodchopper', reps: '10-12', targetWeight: 'RPE 6 — light and controlled', harder: 'Cable Woodchopper with a 2-second pause at full rotation' },
+  { name: 'Hanging Knee Raise', reps: '10-15', targetWeight: 'Bodyweight', harder: 'Hanging Leg Raise — straight legs, toes to the bar' },
+];
+
+function absFinisherEntries(profile, dayIndex = 0) {
+  if (!profile || !profile.absFinisher) return [];
+  if ((profile.excludedMuscles || []).includes('Core')) return [];
+  const blocked = blockedNames(profile);
+  const equip = effectiveEquipment(profile);
+  const pool = ABS_POOL.filter(m => {
+    const lib = LIBRARY.find(e => e.name === m.name);
+    return lib && equipmentOk(lib, equip) && !isBlocked(m.name, blocked) && !avoidByLimitation(lib, profile.limitations);
+  });
+  if (!pool.length) return [];
+  const n = Math.min(3, pool.length);
+  const start = ((dayIndex % pool.length) + pool.length) % pool.length;
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const m = pool[(start + i) % pool.length];
+    const lib = LIBRARY.find(e => e.name === m.name);
+    out.push({
+      name: m.name, muscle: 'Core', sets: 2, reps: m.reps,
+      targetWeight: m.targetWeight, restSeconds: 45,
+      notes: `Abs finisher — ${lib.cue} Progression: climb the rep range over the coming weeks; when you top it two sessions in a row, switch to the harder version: ${m.harder}.`,
+    });
+  }
+  return out;
+}
+
 /* ---------- fallback: template program ---------- */
 
 const SPLITS = {
@@ -546,9 +591,10 @@ function enforceSettingsOnDays(program, profile, history) {
   const blocked = blockedNames(profile);
   const finisher = profile && profile.cardioFinisher
     ? EXTRA_LIBRARY.find(e => e.name === profile.cardioFinisher) : null;
-  if (!blocked.size && !finisher) return program;
+  const absOn = !!(profile && profile.absFinisher);
+  if (!blocked.size && !finisher && !absOn) return program;
   let template = null;
-  const days = program.days.map(day => {
+  const days = program.days.map((day, di) => {
     let exercises = Array.isArray(day.exercises) ? day.exercises.slice() : [];
     if (blocked.size) {
       exercises = exercises.map(ex => {
@@ -565,6 +611,10 @@ function enforceSettingsOnDays(program, profile, history) {
         targetWeight: 'Steady effort', restSeconds: 0,
         notes: `Finisher — ${profile.cardioMinutes || 20} minutes, steady effort.`,
       });
+    }
+    if (absOn) {
+      const have = new Set(exercises.map(e => e.name));
+      for (const e of absFinisherEntries(profile, di)) if (!have.has(e.name)) exercises.push(e);
     }
     return { ...day, exercises };
   });
@@ -660,6 +710,7 @@ function templateProgram(profile, history = null) {
         });
       }
     }
+    if (profile.absFinisher) exercises.push(...absFinisherEntries(profile, di));
     if (profile.stretching) exercises.push({ ...STRETCH_ENTRY });
     return { label: d.label, title: d.title, focus: d.focus, exercises };
   });
@@ -670,12 +721,15 @@ function templateProgram(profile, history = null) {
   const deloadRule = profile.deload && profile.deload !== 'None'
     ? ` Deload ${profile.deload.toLowerCase()}: in a deload week, halve your sets and drop loads about 40% — recover on purpose.`
     : '';
+  const absRule = profile.absFinisher
+    ? ' Abs finisher: every day ends with core work — climb each movement\'s rep range week to week, and when you top a range two sessions in a row, switch to the harder variation named in its notes.'
+    : '';
   return {
     name: `${profile.goal} — ${daysWanted}-Day Starter`,
     summary: `A ${daysWanted}-day weekly split built from a built-in template, matched to your equipment.`,
     rationale: `This program came from the app's built-in starter template (the AI engine is not connected yet — it needs a model key on the server). The split, exercise picks, and starting efforts are matched to your goal, experience, equipment, and limitations, and the per-workout progression rules still adapt your next session from what you log.${splitNote}${accessNote}${seededFromHistory ? ` Starting target weights for ${seededFromHistory} exercise${seededFromHistory === 1 ? '' : 's'} come straight from your logged history — your last top set on each of those lifts.` : ''}`,
     weeklySplit: splitNames,
-    progressionRule: `When you complete every set of an exercise at the top of its rep range, the next session bumps the target slightly. When you miss most sets, it holds or eases off. One good session at a time.${deloadRule}`,
+    progressionRule: `When you complete every set of an exercise at the top of its rep range, the next session bumps the target slightly. When you miss most sets, it holds or eases off. One good session at a time.${deloadRule}${absRule}`,
     days,
   };
 }
@@ -852,6 +906,7 @@ function settingsBlock(profile) {
     profile.equipmentAccess && profile.equipmentAccess !== 'Full gym' ? `- Equipment access: ${profile.equipmentAccess} — program ONLY exercises that fit that access` : '',
     (profile.blockedExercises && profile.blockedExercises.length) ? `- NEVER program these exercises (the athlete's blocklist): ${profile.blockedExercises.join(', ')}` : '',
     profile.cardioFinisher ? `- End every training day with a cardio finisher: ${profile.cardioFinisher} for ${profile.cardioMinutes || 20} minutes` : '',
+    profile.absFinisher ? '- End every training day with an abs finisher: 3 core movements (rotate Dead Bug, Plank, Cable Woodchopper, Hanging Knee Raise as equipment allows), 2 sets each, and in each one\'s notes name the harder variation the athlete progresses to over the coming weeks' : '',
     profile.units === 'kg' ? '- The athlete logs in kilograms: express every target weight in kg' : '',
     structure ? `- Structure: ${structure}` : '',
   ].filter(Boolean).join('\n');
@@ -976,7 +1031,7 @@ async function coachReply(input) {
   const prompt = `You are the athlete's personal AI coach inside their workout app. Be direct, knowledgeable, and brief — a few short paragraphs max, plain language, no hype.
 
 ATHLETE: goal ${profile?.goal ?? '—'}, experience ${profile?.experience ?? '—'}, equipment ${((profile && profile.equipment) || []).join(', ') || 'full gym'}, limitations: ${profile?.limitations || 'none reported'}.
-SETTINGS: ${profile ? `split ${profile.split || 'Auto'}, trains ${profile.daysPerWeek ?? '—'}x/week for about ${profile.sessionMinutes ?? '—'} min, variety ${profile.variety || 'Consistent'}, sets per exercise ${(profile.setsOptions && profile.setsOptions.length) ? profile.setsOptions.join('/') : "coach's choice"}, rep ranges ${(profile.repRanges && profile.repRanges.length) ? profile.repRanges.join(', ') : "coach's choice"}, rep style ${profile.repStyle || 'Standard'}, deload ${profile.deload || 'None'}, focused muscles: ${(profile.focusedMuscles || []).join(', ') || 'none'}, excluded muscles: ${(profile.excludedMuscles || []).join(', ') || 'none'}, warmup ${profile.warmup ? 'on' : 'off'}, stretching ${profile.stretching ? 'on' : 'off'}, supersets ${profile.supersets ? 'on' : 'off'}, dropsets ${profile.dropsets ? 'on' : 'off'}, warmup sets ${profile.warmupSets ? 'on' : 'off'}, units ${profile.units || 'lb'}, progression pace ${profile.progressionPace || 'Standard'}, cardio finisher ${profile.cardioFinisher ? `${profile.cardioFinisher} ${profile.cardioMinutes || 20} min` : 'off'}, blocked exercises: ${(profile.blockedExercises || []).join(', ') || 'none'}` : 'none saved yet'}.
+SETTINGS: ${profile ? `split ${profile.split || 'Auto'}, trains ${profile.daysPerWeek ?? '—'}x/week for about ${profile.sessionMinutes ?? '—'} min, variety ${profile.variety || 'Consistent'}, sets per exercise ${(profile.setsOptions && profile.setsOptions.length) ? profile.setsOptions.join('/') : "coach's choice"}, rep ranges ${(profile.repRanges && profile.repRanges.length) ? profile.repRanges.join(', ') : "coach's choice"}, rep style ${profile.repStyle || 'Standard'}, deload ${profile.deload || 'None'}, focused muscles: ${(profile.focusedMuscles || []).join(', ') || 'none'}, excluded muscles: ${(profile.excludedMuscles || []).join(', ') || 'none'}, warmup ${profile.warmup ? 'on' : 'off'}, stretching ${profile.stretching ? 'on' : 'off'}, supersets ${profile.supersets ? 'on' : 'off'}, dropsets ${profile.dropsets ? 'on' : 'off'}, warmup sets ${profile.warmupSets ? 'on' : 'off'}, units ${profile.units || 'lb'}, progression pace ${profile.progressionPace || 'Standard'}, cardio finisher ${profile.cardioFinisher ? `${profile.cardioFinisher} ${profile.cardioMinutes || 20} min` : 'off'}, abs finisher ${profile.absFinisher ? 'on — 3 core movements end every workout' : 'off'}, blocked exercises: ${(profile.blockedExercises || []).join(', ') || 'none'}` : 'none saved yet'}.
 PROGRAM: ${program ? `${program.name} — ${program.weeklySplit}. Why it's built this way: ${program.rationale}` : 'none yet'}
 NEXT WORKOUT: ${targetDesc}
 RECENT COMPLETED WORKOUTS: ${recentDoneText || 'none yet'}
@@ -986,6 +1041,7 @@ ${convoText}
 
 RULES
 - BLOCKLIST — the athlete has blocked these exercises: ${(profile?.blockedExercises || []).join(', ') || 'none'}. Never program, suggest, or add any of them. If the athlete asks for one by name, decline in plain words and offer the closest allowed alternative instead.
+- ABS — the app has an Abs finisher training setting. If the athlete asks for abs or core work and the setting is OFF, tell them plainly: turn on "Abs finisher" in Settings and the app rebuilds their week with 3 core movements at the end of every workout, progressing over the weeks — do not bolt a one-off ab day onto the program with adjust_today instead. If it is ON, it is already at the end of every workout — point them at today's finisher movements and how the progression works.
 - If the athlete only asks a question (why an exercise, how progression works, form, etc.), answer it and set actionType "none" with an empty updatedExercises list and edit null.
 - PROGRAM EDITS — if they ask to change the program itself, everywhere and from now on, the app applies it immediately (no Apply tap). Return the structured edit and set actionType "none" with an empty updatedExercises list:
   - Remove/replace a whole class of exercises across the whole program (e.g. "remove all barbell exercises and replace them with smith machine exercises", "no more dumbbell work — use cables"): edit { "kind": "replace_all", "matchName": the equipment word in the current exercise names, lower case (e.g. "barbell"), "stem": the replacement name stem (e.g. "Smith Machine") }. "Barbell Bench Press" becomes "Smith Machine Bench Press" — sets, reps, and target weights carry over.
@@ -1027,4 +1083,4 @@ Give exactly 3 alternatives that hit the same muscles, only use their equipment,
   return { source: 'ai', alternatives };
 }
 
-module.exports = { aiStatus, generateProgram, adaptNextSession, coachReply, substitutions, LIBRARY, EXTRA_LIBRARY, progressedTargetFor, splitDayPlan, sanitizeCoachEdit, warmupSetsFor, paceStepFor, effectiveEquipment, equipmentLine, blockedNames, isBlocked, enforceSettingsOnDays };
+module.exports = { aiStatus, generateProgram, adaptNextSession, coachReply, substitutions, LIBRARY, EXTRA_LIBRARY, progressedTargetFor, splitDayPlan, sanitizeCoachEdit, warmupSetsFor, paceStepFor, effectiveEquipment, equipmentLine, blockedNames, isBlocked, enforceSettingsOnDays, absFinisherEntries, ABS_POOL };

@@ -185,6 +185,15 @@ textarea.input { resize: vertical; }
 .rest-timer.rest-done .rest-msg, .rest-timer.rest-done .rest-clock { color: #fff; }
 .rest-timer.rest-done .rest-btn { background: rgba(255,255,255,0.22); color: #fff; }
 
+/* today's body weight — one small row on every exercise card */
+.bw-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 13px; color: var(--dim); flex-wrap: wrap; }
+.bw-row strong { color: var(--text); font-size: 14px; }
+.bw-input {
+  width: 6.5rem; border-radius: 8px; border: 1px solid var(--border); background: var(--bg);
+  padding: 6px 8px; text-align: center; font-weight: 600; color: var(--text);
+}
+.bw-btn { border: none; border-radius: 8px; background: var(--surface2); color: var(--text); padding: 6px 10px; font-size: 13px; font-weight: 600; }
+
 /* bottom sheet / modal */
 .overlay { position: fixed; inset: 0; z-index: 50; display: flex; align-items: flex-end; justify-content: center; background: rgba(0,0,0,0.6); }
 @media (min-width: 640px) { .overlay { align-items: center; padding: 16px; } }

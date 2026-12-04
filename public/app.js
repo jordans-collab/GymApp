@@ -48,6 +48,7 @@ const api = {
   regenerateProgram: (steer) => api.call('/api/regenerate', { method: 'POST', body: { steer } }),
   startWorkout: (id) => api.call(`/api/workouts/${id}/start`, { method: 'POST', body: {} }),
   updateWorkout: (id, exercisesJson) => api.call(`/api/workouts/${id}/update`, { method: 'POST', body: { exercisesJson } }),
+  setBodyWeight: (id, weight) => api.call(`/api/workouts/${id}/bodyweight`, { method: 'POST', body: { weight } }),
   completeWorkout: (id, durationSec) => api.call(`/api/workouts/${id}/complete`, { method: 'POST', body: { durationSec } }),
   skipWorkout: (id) => api.call(`/api/workouts/${id}/skip`, { method: 'POST', body: {} }),
   coachSend: (content) => api.call('/api/coach/send', { method: 'POST', body: { content }, timeoutMs: 100000 }),
@@ -599,6 +600,17 @@ function sessionView(workout, onFinished) {
   let saveState = ''; // '', 'saving', 'offline', 'saved'
   const saveNote = h('p', { class: 'dim', 'aria-live': 'polite', style: 'font-size:13px;margin:4px 0 0' }, '');
   let isActive = workout.status === 'active';
+  /* Today's body weight, on every exercise card (Jordan, Dec 4,
+   * 2026): one value for the day, stored on the workout record
+   * server-side. Until it's entered, every card carries the entry
+   * form; one save — from any card — fills every card, because all
+   * of them render from these same closure values on draw(). Stored
+   * in pounds like every other weight; dispW/toLb convert at the
+   * glass for kg athletes. */
+  let bodyWeight = typeof workout.bodyWeight === 'number' ? workout.bodyWeight : null;
+  let bwEditing = bodyWeight === null;
+  let bwDraft = bodyWeight === null ? '' : String(dispW(bodyWeight));
+  let bwError = '';
   /* Quick edits (job: direct editing of the workout of the day) —
    * swap / add / remove exercises, edit set targets inline, add a
    * cardio finisher. Every change rides the same debounced persist
@@ -750,6 +762,56 @@ function sessionView(workout, onFinished) {
         }, 'Skip')));
   }
 
+  /* Save the body-weight entry. The value lands on every card at
+   * once (optimistic local set + draw), then the server call stores
+   * it on the workout record so a reload keeps it; a failed save
+   * says so on the row instead of silently dropping the number. */
+  function saveBodyWeight() {
+    const v = String(bwDraft ?? '').trim();
+    if (!v) { bwError = 'Type your body weight first.'; draw(); return; }
+    const lb = toLb(v);
+    if (!Number.isFinite(lb) || lb <= 0) { bwError = "That doesn't look like a weight — try again."; draw(); return; }
+    bwError = '';
+    bodyWeight = lb;
+    bwEditing = false;
+    workout.bodyWeight = lb;
+    draw();
+    api.setBodyWeight(workout.id, lb).catch(() => {
+      bwError = "Couldn't save your body weight — it's showing here, but enter it again if it's gone after a reload.";
+      draw();
+    });
+  }
+
+  /* The body-weight row rendered on every exercise card: the day's
+   * value once entered (with a small Edit), otherwise the quick
+   * tap-to-enter form. One row builder for all cards keeps them in
+   * lockstep by construction. */
+  function bwRow() {
+    if (!bwEditing && bodyWeight !== null) {
+      return h('div', { class: 'bw-row' },
+        h('span', {}, 'Body weight today: ', h('strong', {}, `${dispW(bodyWeight)} ${unit()}`)),
+        h('button', {
+          type: 'button', class: 'bw-btn', 'aria-label': "Edit today's body weight",
+          onclick: () => { bwEditing = true; bwDraft = String(dispW(bodyWeight)); bwError = ''; draw(); },
+        }, 'Edit'));
+    }
+    return h('div', { class: 'bw-row' },
+      h('span', {}, 'Body weight today:'),
+      h('input', {
+        type: 'number', inputmode: 'decimal', class: 'bw-input tnum',
+        'aria-label': `Today's body weight in ${unit() === 'kg' ? 'kilograms' : 'pounds'}`,
+        placeholder: unit(), value: bwDraft,
+        oninput: (e) => { bwDraft = e.target.value; },
+        onchange: (e) => { bwDraft = e.target.value; },
+      }),
+      h('button', { type: 'button', class: 'bw-btn', onclick: () => saveBodyWeight() }, 'Save'),
+      bodyWeight !== null ? h('button', {
+        type: 'button', class: 'bw-btn', 'aria-label': 'Cancel editing body weight',
+        onclick: () => { bwEditing = false; bwError = ''; draw(); },
+      }, 'Cancel') : null,
+      bwError ? h('span', { class: 'err-text', style: 'font-size:12px' }, bwError) : null);
+  }
+
   function patchExercise(ei, nextEx) {
     persist(exs.map((ex, i) => (i === ei ? nextEx : ex)));
     draw();
@@ -883,6 +945,7 @@ function sessionView(workout, onFinished) {
             type: 'button', class: 'btn-swap', 'aria-label': `Substitute for ${ex.name}`,
             onclick: () => showSubSheet(workout, ex),
           }, 'Swap ⇄')),
+        bwRow(),
         ex.notes ? h('p', { class: 'dim', style: 'margin-top:4px;font-size:14px' }, ex.notes) : null,
         h('div', { style: 'margin-top:12px;display:flex;flex-direction:column;gap:8px' },
           h('div', { class: 'set-head' }, h('span', {}, 'Set'), h('span', {}, `Weight (${unit()})`), h('span', {}, 'Reps'), h('span', { style: 'text-align:center' }, 'Done')),
@@ -1096,6 +1159,7 @@ function workoutSettingsSection(data) {
     cardioOn: !!pre.cardioFinisher,
     cardioFinisher: ['Treadmill', 'Stationary Bike', 'Rowing Machine', 'Stair Climber', 'Elliptical'].includes(pre.cardioFinisher) ? pre.cardioFinisher : 'Treadmill',
     cardioMinutes: pre.cardioMinutes || 20,
+    absFinisher: !!pre.absFinisher,
     blocked: [...(pre.blockedExercises || [])],
     blockQuery: '',
     lib: null,
@@ -1162,6 +1226,7 @@ function workoutSettingsSection(data) {
             units: f.units, equipmentAccess: f.equipmentAccess, trainingDays: f.trainingDays,
             progressionPace: f.progressionPace,
             cardioFinisher: f.cardioOn ? f.cardioFinisher : '', cardioMinutes: f.cardioMinutes,
+            absFinisher: f.absFinisher,
             blockedExercises: f.blocked, appearance: f.appearance,
           });
           state.settingsFlash = d.regenerated
@@ -1316,6 +1381,9 @@ function workoutSettingsSection(data) {
               'aria-label': `${m} minute finisher`, 'aria-pressed': f.cardioMinutes === m,
               onclick: () => { f.cardioMinutes = m; draw(); },
             }, `${m} min`)))) : null),
+      h('section', { class: 'section' },
+        h('h2', { class: 'h-sec' }, 'Abs finisher'),
+        toggle('Abs finisher', 'Every workout ends with 3 core movements that progress over the weeks — climb the reps, then move to the harder version.', 'absFinisher')),
       h('section', { class: 'section' },
         h('h2', { class: 'h-sec' }, 'Never program these'),
         h('p', { class: 'dim', style: 'font-size:14px' }, 'Exercises the coach must never give you — generation skips them, swaps never suggest them, and the coach refuses to add them.'),

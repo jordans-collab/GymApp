@@ -57,7 +57,7 @@ function emptyStore() {
   return {
     profile: null,          // { goal, experience, daysPerWeek, equipment[], limitations, sessionMinutes, createdAt, updatedAt }
     programs: [],           // { id, name, summary, rationale, weeklySplit, progressionRule, structureJson, isActive, source, createdAt }
-    workouts: [],           // { id, programId, title, focus, dayLabel, status, exercisesJson, aiNote, scheduledFor, durationSec, createdAt, completedAt }
+    workouts: [],           // { id, programId, title, focus, dayLabel, status, exercisesJson, aiNote, scheduledFor, durationSec, bodyWeight, createdAt, completedAt }
     adjustments: [],        // { id, workoutId, nextWorkoutId, title, explanation, detailJson, source, createdAt }
     coachMessages: [],      // { id, role, content, suggestionJson, applied, createdAt }
     prs: [],                // { exercise, weight, reps, date } — from Gravl import
@@ -212,6 +212,7 @@ function effectiveProfile(p) {
     progressionPace: PACE_OPTIONS.includes(p.progressionPace) ? p.progressionPace : 'Standard',
     cardioFinisher: CARDIO_OPTIONS.includes(p.cardioFinisher) ? p.cardioFinisher : '',
     cardioMinutes: Number.isInteger(p.cardioMinutes) ? Math.min(120, Math.max(5, p.cardioMinutes)) : 20,
+    absFinisher: !!p.absFinisher,
     blockedExercises: cleanBlocked(p.blockedExercises) || [],
     appearance: APPEARANCE_OPTIONS.includes(p.appearance) ? p.appearance : 'Auto',
     source: p.source || 'onboarding',
@@ -406,6 +407,7 @@ function createWeekWorkouts(store, programId, gen, startOffset, opts = {}) {
       aiNote: '',
       scheduledFor: datePlus(offset),
       durationSec: null,
+      bodyWeight: null, // the athlete's body weight that day (lb) — entered from any exercise card
       createdAt: new Date().toISOString(),
       completedAt: null,
     };
@@ -556,6 +558,7 @@ function workoutOut(w) {
     id: w.id, title: w.title, focus: w.focus, dayLabel: w.dayLabel, status: w.status,
     exercisesJson: w.exercisesJson, aiNote: w.aiNote, scheduledFor: w.scheduledFor,
     durationSec: w.durationSec ?? null,
+    bodyWeight: w.bodyWeight ?? null,
     completedAt: w.completedAt || null, createdAt: w.createdAt,
   };
 }
@@ -804,7 +807,7 @@ const PROFILE_MERGE_FIELDS = [
   'split', 'splitCustom', 'variety', 'setsOptions', 'repRanges', 'repStyle', 'deload',
   'focusedMuscles', 'excludedMuscles', 'warmup', 'stretching', 'supersets', 'dropsets',
   'warmupSets', 'restTimer', 'restSeconds', 'restAutoStart', 'units', 'equipmentAccess',
-  'trainingDays', 'progressionPace', 'cardioFinisher', 'cardioMinutes', 'blockedExercises', 'appearance',
+  'trainingDays', 'progressionPace', 'cardioFinisher', 'cardioMinutes', 'absFinisher', 'blockedExercises', 'appearance',
 ];
 function fieldEmpty(v) {
   return v === undefined || v === null || v === '' || (Array.isArray(v) && v.length === 0);
@@ -1697,6 +1700,7 @@ app.post('/api/onboarding', requireAuth, async (req, res) => {
     progressionPace: prev ? prev.progressionPace : 'Standard',
     cardioFinisher: prev ? prev.cardioFinisher : '',
     cardioMinutes: prev ? prev.cardioMinutes : 20,
+    absFinisher: prev ? !!prev.absFinisher : !!genProfile.absFinisher,
     blockedExercises: prev ? prev.blockedExercises : [],
     appearance: prev ? prev.appearance : 'Auto',
     source: (store.profile && store.profile.source) || 'onboarding',
@@ -1782,7 +1786,7 @@ function parseSettings(b, current) {
     warmupSets: bool(b.warmupSets, current.warmupSets), restTimer: bool(b.restTimer, current.restTimer),
     restSeconds, restAutoStart: bool(b.restAutoStart, current.restAutoStart),
     units, equipmentAccess, trainingDays, progressionPace,
-    cardioFinisher, cardioMinutes, blockedExercises, appearance,
+    cardioFinisher, cardioMinutes, absFinisher: bool(b.absFinisher, current.absFinisher), blockedExercises, appearance,
   };
 }
 
@@ -1794,7 +1798,7 @@ function generationSignature(p) {
     // Round-3 fields that change what generation produces. NOT here
     // (display/session-only, saving them must not rebuild the week):
     // units, restSeconds, restAutoStart, appearance.
-    p.equipmentAccess, p.trainingDays, p.progressionPace, p.cardioFinisher, p.cardioMinutes, p.blockedExercises,
+    p.equipmentAccess, p.trainingDays, p.progressionPace, p.cardioFinisher, p.cardioMinutes, p.absFinisher, p.blockedExercises,
   ]);
 }
 
@@ -1849,6 +1853,30 @@ app.post('/api/workouts/:id/update', requireAuth, (req, res) => {
   w.exercisesJson = req.body.exercisesJson;
   saveStore(store);
   res.json({ ok: true });
+});
+
+/* Today's body weight lives on the day's workout record (Jordan,
+ * Dec 4, 2026): every exercise card shows it, one entry from any
+ * card sets it for the whole day. Stored in pounds like every other
+ * weight in the app; the client converts for kg athletes. A null
+ * weight clears it. */
+app.post('/api/workouts/:id/bodyweight', requireAuth, (req, res) => {
+  const store = loadStore(req.userKey);
+  const w = findWorkout(store, req.params.id);
+  if (!w) return res.status(404).json({ error: 'Workout not found.' });
+  const raw = (req.body || {}).weight;
+  if (raw === null || raw === undefined) {
+    w.bodyWeight = null;
+    saveStore(store);
+    return res.json({ ok: true, bodyWeight: null });
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 30 || n > 1500) {
+    return res.status(400).json({ error: 'Body weight must be a number between 30 and 1500 lb.' });
+  }
+  w.bodyWeight = Math.round(n * 10) / 10;
+  saveStore(store);
+  res.json({ ok: true, bodyWeight: w.bodyWeight });
 });
 
 app.post('/api/workouts/:id/complete', requireAuth, async (req, res) => {
