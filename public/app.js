@@ -49,6 +49,7 @@ const api = {
   startWorkout: (id) => api.call(`/api/workouts/${id}/start`, { method: 'POST', body: {} }),
   updateWorkout: (id, exercisesJson) => api.call(`/api/workouts/${id}/update`, { method: 'POST', body: { exercisesJson } }),
   setBodyWeight: (id, weight) => api.call(`/api/workouts/${id}/bodyweight`, { method: 'POST', body: { weight } }),
+  nextSetWeight: (id, body) => api.call(`/api/workouts/${id}/next-set-weight`, { method: 'POST', body, timeoutMs: 25000 }),
   completeWorkout: (id, durationSec) => api.call(`/api/workouts/${id}/complete`, { method: 'POST', body: { durationSec } }),
   skipWorkout: (id) => api.call(`/api/workouts/${id}/skip`, { method: 'POST', body: {} }),
   coachSend: (content) => api.call('/api/coach/send', { method: 'POST', body: { content }, timeoutMs: 100000 }),
@@ -611,6 +612,13 @@ function sessionView(workout, onFinished) {
   let bwEditing = bodyWeight === null;
   let bwDraft = bodyWeight === null ? '' : String(dispW(bodyWeight));
   let bwError = '';
+  /* Next-set weight suggestions (Jordan, Dec 4, 2026): when a set is
+   * checked off, the next set's weight box is pre-filled — instantly
+   * with the built-in rule, then swapped for the AI coach's pick if
+   * it lands while the box is still the suggestion. Keys are
+   * "ei:si" of the SUGGESTED set; typing in the box removes the key
+   * (the box is the athlete's from then on). */
+  const suggestedSets = new Set();
   /* Quick edits (job: direct editing of the workout of the day) —
    * swap / add / remove exercises, edit set targets inline, add a
    * cardio finisher. Every change rides the same debounced persist
@@ -1032,13 +1040,74 @@ function sessionView(workout, onFinished) {
     container.append(actions);
   }
 
+  /* The built-in next-set rule, mirrored from the server (storage
+   * is pounds): target reps met or beaten -> +5 lb upper-body /
+   * +10 lb lower-body; fell short -> same weight. */
+  const LOWER_BODY = ['Quads', 'Hamstrings', 'Glutes', 'Calves'];
+  function repTopOf(reps) {
+    const parts = String(reps || '').split('-').map(x => parseInt(x, 10)).filter(Number.isFinite);
+    return parts.length ? parts[parts.length - 1] : null;
+  }
+  function fallbackNextWeight(ex, set) {
+    const w = Number(set.actualWeight);
+    if (!Number.isFinite(w) || !(w > 0)) return null;
+    const top = repTopOf(set.reps);
+    const r = Number(set.actualReps);
+    if (top === null || !Number.isFinite(r)) return Math.round(w * 10) / 10;
+    if (r >= top) return Math.round((w + (LOWER_BODY.includes(ex.muscle) ? 10 : 5)) * 10) / 10;
+    return Math.round(w * 10) / 10;
+  }
+
+  /* After a set is checked off: pre-fill the NEXT set's weight box.
+   * The rule's answer goes in immediately (logging never waits);
+   * the coach's pick replaces it only if the box still holds the
+   * rule's answer untouched and the set hasn't been logged. Warm-up
+   * sets are programmed ramps — never suggested over. */
+  function maybeSuggestNext(ei, si) {
+    const ex = exs[ei];
+    if (!ex || !Array.isArray(ex.sets)) return;
+    const logged = ex.sets[si];
+    const nxt = ex.sets[si + 1];
+    if (!logged || !nxt) return;
+    if (logged.setType === 'Warm-up' || nxt.setType === 'Warm-up') return;
+    if (!(Number(logged.actualWeight) > 0) || nxt.done) return;
+    if (nxt.actualWeight !== null && nxt.actualWeight !== undefined && nxt.actualWeight !== '') return;
+    const fb = fallbackNextWeight(ex, logged);
+    if (fb === null) return;
+    const key = `${ei}:${si + 1}`;
+    suggestedSets.add(key);
+    persist(exs.map((e2, i) => i !== ei ? e2 : {
+      ...e2, sets: e2.sets.map((s, j) => j !== si + 1 ? s : { ...s, actualWeight: fb }),
+    }));
+    const todaySets = ex.sets.slice(0, si)
+      .filter(s => s.done && Number(s.actualWeight) > 0)
+      .map(s => ({ weight: s.actualWeight, reps: s.actualReps }));
+    api.nextSetWeight(workout.id, {
+      exerciseName: ex.name, muscle: ex.muscle,
+      weight: logged.actualWeight, reps: logged.actualReps, targetReps: logged.reps,
+      todaySets,
+    }).then(d => {
+      if (!d || !(Number(d.weight) > 0) || d.weight === fb) return;
+      if (!suggestedSets.has(key)) return; // the athlete made the box theirs
+      const cur = exs[ei] && exs[ei].sets[si + 1];
+      if (!cur || cur.done || Number(cur.actualWeight) !== fb) return;
+      persist(exs.map((e2, i) => i !== ei ? e2 : {
+        ...e2, sets: e2.sets.map((s, j) => j !== si + 1 ? s : { ...s, actualWeight: d.weight }),
+      }));
+      draw();
+    }).catch(() => { /* the rule's answer is already in the box */ });
+  }
+
   function patchSet(ei, si, patch, openTimer = false) {
     ensureStarted();
+    // Typing a weight by hand takes the box out of suggestion land.
+    if (patch.actualWeight !== undefined && patch.done === undefined) suggestedSets.delete(`${ei}:${si}`);
     const next = exs.map((ex, i) => i !== ei ? ex : { ...ex, sets: ex.sets.map((s, j) => j !== si ? s : { ...s, ...patch }) });
     persist(next);
     // Checking a set off starts that exercise's own rest timer on
     // its card (Settings toggles honored inside startRestTimer).
     if (openTimer) startRestTimer(ei);
+    if (patch.done === true) maybeSuggestNext(ei, si);
     draw();
   }
 

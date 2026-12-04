@@ -1879,6 +1879,46 @@ app.post('/api/workouts/:id/bodyweight', requireAuth, (req, res) => {
   res.json({ ok: true, bodyWeight: w.bodyWeight });
 });
 
+/* Next-set weight (Jordan, Dec 4, 2026): after a set is logged, the
+ * coach picks the weight for the next set of that exercise. The
+ * client sends the set just logged (it has fresher state than the
+ * debounced save), the server adds the exercise's history, and
+ * ai.suggestNextSetWeight answers — model when it can, the built-in
+ * rule when it can't. The client pre-fills the rule's answer
+ * instantly and only swaps in this answer if the box is untouched,
+ * so logging never waits on the model. */
+app.post('/api/workouts/:id/next-set-weight', requireAuth, async (req, res) => {
+  const store = loadStore(req.userKey);
+  const w = findWorkout(store, req.params.id);
+  if (!w) return res.status(404).json({ error: 'Workout not found.' });
+  const b = req.body || {};
+  const justWeight = Number(b.weight);
+  const justReps = Number(b.reps);
+  if (!Number.isFinite(justWeight) || !(justWeight > 0) || !Number.isFinite(justReps)) {
+    return res.json({ ok: true, weight: null, source: 'fallback' });
+  }
+  const name = typeof b.exerciseName === 'string' ? b.exerciseName.slice(0, 80) : '';
+  const muscle = typeof b.muscle === 'string' ? b.muscle.slice(0, 40) : '';
+  const targetReps = typeof b.targetReps === 'string' ? b.targetReps.slice(0, 20) : '';
+  const todaySets = Array.isArray(b.todaySets)
+    ? b.todaySets.slice(0, 12)
+      .map(s => ({ weight: Number(s && s.weight) || 0, reps: Number(s && s.reps) || 0 }))
+      .filter(s => s.weight > 0)
+    : [];
+  const history = name ? (computeExerciseHistory(store)[name] || null) : null;
+  try {
+    const out = await ai.suggestNextSetWeight({
+      exerciseName: name, muscle, justWeight, justReps, targetReps, todaySets, history,
+    });
+    return res.json({ ok: true, weight: out.weight, source: out.source });
+  } catch {
+    return res.json({
+      ok: true, source: 'fallback',
+      weight: ai.nextSetFallbackWeight({ weight: justWeight, reps: justReps, targetReps, muscle }),
+    });
+  }
+});
+
 app.post('/api/workouts/:id/complete', requireAuth, async (req, res) => {
   const durationSec = Number.isInteger((req.body || {}).durationSec) ? Math.min(86400, Math.max(0, req.body.durationSec)) : 0;
   const store = loadStore(req.userKey);

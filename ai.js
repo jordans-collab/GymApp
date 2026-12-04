@@ -1072,6 +1072,72 @@ RULES
   };
 }
 
+/* ---------- next-set weight: the coach fills the next box ---------- */
+
+/* The fallback rule for the next set's weight, as a pure function
+ * (pounds in, pounds out — storage is always lb): target reps met
+ * or beaten -> a step up (+5 upper-body, +10 lower-body); reps fell
+ * short -> the same weight again. No usable weight or no readable
+ * target -> null (the caller leaves the box as it was). */
+function nextSetFallbackWeight({ weight, reps, targetReps, muscle }) {
+  const w = Number(weight);
+  if (!Number.isFinite(w) || !(w > 0)) return null;
+  const top = repTop(targetReps);
+  const r = Number(reps);
+  if (top === null || !Number.isFinite(r)) return Math.round(w * 10) / 10;
+  if (r >= top) return Math.round((w + (LOWER_BODY_MUSCLES.includes(muscle) ? 10 : 5)) * 10) / 10;
+  return Math.round(w * 10) / 10;
+}
+
+const NEXT_SET_SHAPE = `{ "weight": number }`;
+const AI_NEXT_SET_TIMEOUT_MS = Number(process.env.AI_NEXT_SET_TIMEOUT_MS) || 12000;
+
+/* Pick the weight for the NEXT set of the exercise the athlete just
+ * logged. The model sees the set just done (weight x reps vs the
+ * target), the earlier sets today, and the exercise's recent history
+ * (last session's sets, best ever). Its answer is sanity-banded
+ * against the set just logged and rounded to the nearest 2.5 lb;
+ * anything off — no key, slow, error, implausible — lands on the
+ * built-in rule above, tagged source "fallback". The client never
+ * blocks on this: it pre-fills the rule's answer instantly and swaps
+ * in the coach's pick only if it arrives while the box is untouched. */
+async function suggestNextSetWeight(input) {
+  const {
+    exerciseName, muscle, justWeight, justReps, targetReps,
+    todaySets = [], history = null,
+  } = input;
+  const fb = () => ({
+    source: 'fallback',
+    weight: nextSetFallbackWeight({ weight: justWeight, reps: justReps, targetReps, muscle }),
+  });
+  if (!provider()) return fb();
+  const todayText = todaySets.length
+    ? todaySets.map((s, i) => `set ${i + 1}: ${s.weight} lb x ${s.reps}`).join('; ')
+    : 'the set just logged is the first set today';
+  const histText = history && history.sessions
+    ? `Last session (${history.lastDate || 'unknown date'}): ${(history.lastSets || []).map(s => `${s.weight} lb x ${s.reps}`).join('; ') || 'no sets recorded'}; top weight ${history.lastTopWeight} lb; best ever ${history.maxWeight} lb over ${history.sessions} session(s).`
+    : 'No logged history for this exercise yet.';
+  const prompt = `You are the athlete's strength coach inside their workout app. They just logged a set — pick the weight (in pounds) for their NEXT set of the same exercise.
+
+Exercise: ${exerciseName} (${muscle || 'general'})
+Set just logged: ${justWeight} lb x ${justReps} reps (the set's target was ${targetReps} reps)
+Earlier sets today: ${todayText}
+Recent history: ${histText}
+
+Rules: small steps only (2.5-10 lb). Beating the target reps can earn a small increase; falling short means hold the weight or drop it slightly; fatigue is real — a later set usually holds or drops a touch rather than climbing. Answer with the weight for the next set only.`;
+  try {
+    const out = await completeJson(prompt, NEXT_SET_SHAPE, AI_NEXT_SET_TIMEOUT_MS);
+    const w = Number(out && out.weight);
+    if (!Number.isFinite(w) || !(w > 0)) return fb();
+    /* Sanity band around the set just logged: a pick outside it is
+     * the model misreading the situation, and the rule knows better. */
+    if (w < justWeight * 0.5 || w > justWeight * 1.5 + 25) return fb();
+    return { source: 'ai', weight: Math.round(w / 2.5) * 2.5 };
+  } catch {
+    return fb();
+  }
+}
+
 async function substitutions(input) {
   if (!provider()) return { source: 'fallback', alternatives: librarySubstitutions(input) };
   const prompt = `An athlete needs substitutes for "${input.exerciseName}"${input.muscle ? ` (targets: ${input.muscle})` : ''}. Reason: ${input.reason}.
@@ -1083,4 +1149,4 @@ Give exactly 3 alternatives that hit the same muscles, only use their equipment,
   return { source: 'ai', alternatives };
 }
 
-module.exports = { aiStatus, generateProgram, adaptNextSession, coachReply, substitutions, LIBRARY, EXTRA_LIBRARY, progressedTargetFor, splitDayPlan, sanitizeCoachEdit, warmupSetsFor, paceStepFor, effectiveEquipment, equipmentLine, blockedNames, isBlocked, enforceSettingsOnDays, absFinisherEntries, ABS_POOL };
+module.exports = { aiStatus, generateProgram, adaptNextSession, coachReply, substitutions, suggestNextSetWeight, nextSetFallbackWeight, LIBRARY, EXTRA_LIBRARY, progressedTargetFor, splitDayPlan, sanitizeCoachEdit, warmupSetsFor, paceStepFor, effectiveEquipment, equipmentLine, blockedNames, isBlocked, enforceSettingsOnDays, absFinisherEntries, ABS_POOL };
