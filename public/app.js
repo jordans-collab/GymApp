@@ -419,34 +419,8 @@ function renderOnboarding(root) {
 /* Duration and auto-start come from Workout Settings (Tools). With
  * auto-start off the timer opens paused — the athlete starts it when
  * they're actually resting. */
-function showRestTimer(seconds, opts = {}) {
-  document.querySelector('.timer')?.remove();
-  let left = seconds;
-  let running = opts.autoStart !== false;
-  const clock = h('p', { class: 'clock tnum' }, '');
-  const hint = h('p', { style: 'margin-top:8px;font-size:14px;font-weight:600;color:var(--hot)' }, '');
-  const pauseBtn = h('button', { type: 'button', onclick: () => { running = !running; pauseBtn.textContent = running ? 'Pause' : 'Resume'; } }, running ? 'Pause' : 'Resume');
-  const box = h('div', { class: 'timer', role: 'dialog', 'aria-label': 'Rest timer' },
-    h('div', { class: 'row-between' },
-      h('div', {},
-        h('p', { style: 'font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:0.1em;color:var(--dim);margin:0' }, 'Rest'),
-        clock),
-      h('div', { class: 'row', style: 'flex-wrap:wrap;justify-content:flex-end' },
-        h('button', { type: 'button', 'aria-label': 'Add 30 seconds', onclick: () => { left += 30; paint(); } }, '+30s'),
-        pauseBtn,
-        h('button', { type: 'button', class: 'done', 'aria-label': 'Close timer', onclick: close }, 'Done'))),
-    hint);
-  function paint() {
-    const mm = Math.floor(left / 60), ss = left % 60;
-    clock.textContent = `${mm}:${String(ss).padStart(2, '0')}`;
-    clock.style.color = left === 0 ? 'var(--hot)' : 'var(--text)';
-    hint.textContent = left === 0 ? "Time's up — next set." : '';
-  }
-  const iv = setInterval(() => { if (running) { left = Math.max(0, left - 1); paint(); } }, 1000);
-  function close() { clearInterval(iv); box.remove(); }
-  paint();
-  document.body.append(box);
-}
+/* The rest timer lives on each exercise card now — see
+ * startRestTimer / restTimerRow inside sessionView. */
 
 /* ================= Substitution sheet ================= */
 function showSubSheet(workout, exercise, onDone) {
@@ -616,14 +590,15 @@ function sessionView(workout, onFinished) {
    * the server copy means the last session ended mid-sync (dead
    * connection, killed app). Adopt it — the persist below re-syncs
    * it to the server right away. */
-  const draft = workout.status === 'active' ? readDraft(workout.id) : null;
+  const draft = (workout.status === 'active' || workout.status === 'planned') ? readDraft(workout.id) : null;
   if (draft && loggedDataCount(draft) > loggedDataCount(exs)) exs = draft;
-  const startedAt = Date.now();
+  let startedAt = Date.now();
   let saveTimer = null;
+  let startPromise = null;
   let dirty = false;
   let saveState = ''; // '', 'saving', 'offline', 'saved'
   const saveNote = h('p', { class: 'dim', 'aria-live': 'polite', style: 'font-size:13px;margin:4px 0 0' }, '');
-  const isActive = workout.status === 'active';
+  let isActive = workout.status === 'active';
   /* Quick edits (job: direct editing of the workout of the day) —
    * swap / add / remove exercises, edit set targets inline, add a
    * cardio finisher. Every change rides the same debounced persist
@@ -644,7 +619,7 @@ function sessionView(workout, onFinished) {
   function flushSave() {
     dirty = false;
     saveState = 'saving'; paintSaveNote();
-    api.updateWorkout(workout.id, JSON.stringify(exs)).then(() => {
+    const send = () => api.updateWorkout(workout.id, JSON.stringify(exs)).then(() => {
       saveState = 'saved'; paintSaveNote();
       draftFlushers.delete(workout.id);
     }).catch(() => {
@@ -654,6 +629,10 @@ function sessionView(workout, onFinished) {
       saveState = 'offline'; paintSaveNote();
       draftFlushers.set(workout.id, flushSave);
     });
+    // An auto-start fired by the first logged set must land before
+    // the update, so the server sees start → sets in that order.
+    if (startPromise) { const p = startPromise; startPromise = null; p.then(send, send); }
+    else send();
   }
   function persist(next) {
     exs = next;
@@ -661,6 +640,114 @@ function sessionView(workout, onFinished) {
     writeDraft(workout.id, next); // local first — survives anything
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = setTimeout(flushSave, 600);
+  }
+
+  /* Logging a set IS starting the workout. The Today tab opens on
+   * the next planned session, and its set controls used to render
+   * disabled until a "Start workout" button at the very bottom of
+   * the page was tapped — the cards looked ready but every weight
+   * box, reps box and ✓ was dead (Jordan, at the gym, Dec 4, 2026).
+   * Now the first logged set starts the session: controls are live
+   * on a planned workout, and the start call rides ahead of the
+   * first save (see flushSave). */
+  function ensureStarted() {
+    if (isActive) return;
+    isActive = true;
+    startedAt = Date.now();
+    if (!startPromise) {
+      startPromise = api.startWorkout(workout.id).catch(() => {
+        // The sets still save — /update accepts a planned workout —
+        // and Finish works from either state, so a lost start call
+        // never costs the athlete a logged set.
+      });
+    }
+  }
+
+  /* Per-card rest timers (Jordan, Dec 4, 2026): every exercise card
+   * carries its own countdown. Checking a set off starts that
+   * exercise's timer at its rest duration; the row on the card can
+   * be adjusted (−30s / +30s), paused, or skipped; at zero the row
+   * turns hot with "Time's up — next set" and buzzes where the
+   * device supports it. State lives here, not in the DOM, so a
+   * countdown survives the re-render every interaction causes; one
+   * 1-second clock paints the visible rows in place and cleans
+   * itself up when this view leaves the screen. The Settings
+   * toggles (Rest timer on/off, auto-start) are honored as before;
+   * the duration is the exercise's own programmed rest, with the
+   * Settings duration as fallback (see startRestTimer). */
+  const restTimers = new Map(); // ei -> { left, total, running, done }
+  let restClock = null;
+  function fmtRestClock(s) { return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; }
+  function buzz() { try { if (navigator.vibrate) navigator.vibrate(200); } catch { /* no buzzer — the hot row is the signal */ } }
+  function startRestTimer(ei) {
+    const prof = state.data && state.data.profile;
+    if (prof && prof.restTimer === false) return; // Settings → Rest timer is off
+    // The exercise's own programmed rest wins. The Settings duration
+    // is only the fallback: the server resolves the profile's
+    // restSeconds to 90 whenever the user never picked one, so
+    // reading the profile first (as the old popup did) would pin
+    // every exercise to 90s and the programmed rests (e.g. 150s on
+    // bench) would never show. A rest of 0 (cardio finisher) means
+    // no timer at all.
+    const total = exs[ei]?.restSeconds ?? (prof && prof.restSeconds) ?? 90;
+    if (!(total > 0)) return;
+    restTimers.set(ei, { left: total, total, running: !(prof && prof.restAutoStart === false), done: false });
+    ensureRestClock();
+  }
+  function ensureRestClock() {
+    if (restClock) return;
+    restClock = setInterval(() => {
+      if (!document.contains(container)) { clearInterval(restClock); restClock = null; return; }
+      for (const [ei, t] of restTimers) {
+        if (t.running && !t.done) {
+          t.left = Math.max(0, t.left - 1);
+          if (t.left === 0) { t.done = true; t.running = false; buzz(); }
+        }
+        paintRestTimer(ei);
+      }
+    }, 1000);
+  }
+  function paintRestTimer(ei) {
+    const slot = container.querySelector(`[data-rest-slot="${ei}"]`);
+    if (!slot) return;
+    const t = restTimers.get(ei);
+    if (!t) { slot.style.display = 'none'; return; }
+    slot.style.display = '';
+    slot.classList.toggle('rest-done', t.done);
+    const clock = slot.querySelector('.rest-clock');
+    if (clock) clock.textContent = fmtRestClock(t.left);
+    const msg = slot.querySelector('.rest-msg');
+    if (msg) msg.textContent = t.done ? "Time's up — next set" : (t.running ? 'Rest' : 'Rest — tap Start');
+    const tog = slot.querySelector('.rest-toggle');
+    if (tog) tog.textContent = t.running ? 'Pause' : 'Start';
+  }
+  function adjustRest(ei, d) {
+    const t = restTimers.get(ei);
+    if (!t) return;
+    t.left = Math.min(3600, Math.max(0, t.left + d));
+    if (t.left === 0) { if (!t.done) { t.done = true; t.running = false; buzz(); } }
+    else if (t.done) { t.done = false; t.running = true; }
+    paintRestTimer(ei);
+  }
+  function restTimerRow(ei) {
+    const t = restTimers.get(ei);
+    return h('div', {
+      class: `rest-timer${t && t.done ? ' rest-done' : ''}`, 'data-rest-slot': ei,
+      style: t ? '' : 'display:none',
+    },
+      h('span', { class: 'rest-msg' }, t ? (t.done ? "Time's up — next set" : (t.running ? 'Rest' : 'Rest — tap Start')) : ''),
+      h('span', { class: 'rest-clock tnum' }, t ? fmtRestClock(t.left) : ''),
+      h('div', { class: 'row', style: 'gap:6px;margin-left:auto' },
+        h('button', { type: 'button', class: 'rest-btn', 'aria-label': 'Rest timer minus 30 seconds', onclick: () => adjustRest(ei, -30) }, '−30s'),
+        h('button', { type: 'button', class: 'rest-btn', 'aria-label': 'Rest timer plus 30 seconds', onclick: () => adjustRest(ei, 30) }, '+30s'),
+        h('button', {
+          type: 'button', class: 'rest-btn rest-toggle', 'aria-label': 'Pause or resume the rest timer',
+          onclick: () => { const x = restTimers.get(ei); if (x) { x.running = !x.running; if (x.running) x.done = false; paintRestTimer(ei); } },
+        }, t && t.running ? 'Pause' : 'Start'),
+        h('button', {
+          type: 'button', class: 'rest-btn', 'aria-label': 'Skip the rest timer',
+          onclick: () => { restTimers.delete(ei); paintRestTimer(ei); },
+        }, 'Skip')));
   }
 
   function patchExercise(ei, nextEx) {
@@ -766,6 +853,10 @@ function sessionView(workout, onFinished) {
 
   function draw() {
     container.replaceChildren();
+    // Set controls are live on planned workouts too — the first
+    // logged set auto-starts the session (ensureStarted). Only a
+    // non-planned, non-active workout (e.g. skipped) stays locked.
+    const controlsOff = !isActive && workout.status !== 'planned';
     if (workout.aiNote) {
       container.append(h('div', { class: 'note-box' },
         h('p', {}, 'AI adjusted this session'),
@@ -803,18 +894,18 @@ function sessionView(workout, onFinished) {
                 type: 'number', inputmode: 'decimal', class: 'set-input tnum',
                 'aria-label': `${ex.name} set ${si + 1} weight in ${unit() === 'kg' ? 'kilograms' : 'pounds'}`,
                 placeholder: (convTarget(s.targetWeight || '') || '').replace(/[^0-9.]/g, '') || '—',
-                value: s.actualWeight === null || s.actualWeight === undefined ? '' : dispW(s.actualWeight), disabled: !isActive,
+                value: s.actualWeight === null || s.actualWeight === undefined ? '' : dispW(s.actualWeight), disabled: controlsOff,
                 onchange: (e) => patchSet(ei, si, { actualWeight: e.target.value === '' ? null : toLb(e.target.value) }),
               }),
               h('input', {
                 type: 'number', inputmode: 'numeric', class: 'set-input tnum',
                 'aria-label': `${ex.name} set ${si + 1} reps done`,
-                placeholder: s.reps, value: s.actualReps ?? '', disabled: !isActive,
+                placeholder: s.reps, value: s.actualReps ?? '', disabled: controlsOff,
                 onchange: (e) => patchSet(ei, si, { actualReps: e.target.value === '' ? null : Number(e.target.value) }),
               }),
               h('button', {
                 type: 'button', class: `done-btn${s.done ? ' on' : ''}`,
-                'aria-label': `Mark ${ex.name} set ${si + 1} done`, 'aria-pressed': s.done, disabled: !isActive,
+                'aria-label': `Mark ${ex.name} set ${si + 1} done`, 'aria-pressed': s.done, disabled: controlsOff,
                 onclick: () => patchSet(ei, si, {
                   done: !s.done,
                   actualReps: s.actualReps ?? (parseInt(s.reps, 10) || null),
@@ -823,6 +914,7 @@ function sessionView(workout, onFinished) {
               }, '✓'));
             return row;
           })),
+        restTimerRow(ei),
         h('p', { class: 'dim', style: 'margin-top:8px;padding:0 4px;font-size:12px' },
           `Target: ${ex.sets[0]?.reps ?? ''} reps @ ${convTarget(ex.sets[0]?.targetWeight ?? '')} per set`));
       list.append(sec);
@@ -878,14 +970,12 @@ function sessionView(workout, onFinished) {
   }
 
   function patchSet(ei, si, patch, openTimer = false) {
+    ensureStarted();
     const next = exs.map((ex, i) => i !== ei ? ex : { ...ex, sets: ex.sets.map((s, j) => j !== si ? s : { ...s, ...patch }) });
     persist(next);
-    // The rest timer is a Settings toggle (Tools → Rest timer); its
-    // duration and auto-start are Settings too.
-    const prof = state.data && state.data.profile;
-    if (openTimer && !(prof && prof.restTimer === false)) {
-      showRestTimer((prof && prof.restSeconds) || exs[ei]?.restSeconds || 90, { autoStart: !(prof && prof.restAutoStart === false) });
-    }
+    // Checking a set off starts that exercise's own rest timer on
+    // its card (Settings toggles honored inside startRestTimer).
+    if (openTimer) startRestTimer(ei);
     draw();
   }
 

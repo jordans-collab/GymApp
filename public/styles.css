@@ -176,15 +176,14 @@ textarea.input { resize: vertical; }
 .done-btn.on { background: var(--accent-bright); color: var(--accent-ink); }
 .done-btn:disabled { opacity: 0.4; }
 
-/* rest timer */
-.timer {
-  position: fixed; left: 0; right: 0; bottom: 6rem; z-index: 40; margin: 0 auto;
-  width: calc(100% - 2rem); max-width: 28rem; border-radius: 16px; border: 1px solid var(--border);
-  background: var(--surface); padding: 16px; box-shadow: 0 25px 50px rgba(0,0,0,0.35);
-}
-.timer .clock { font-family: "Barlow Condensed", sans-serif; font-size: 48px; font-weight: 700; line-height: 1; }
-.timer button { border: none; border-radius: 8px; background: var(--surface2); padding: 8px 12px; font-size: 14px; font-weight: 600; }
-.timer button.done { background: var(--hot); color: #fff; }
+/* per-card rest timer */
+.rest-timer { display: flex; align-items: center; gap: 10px; margin-top: 10px; padding: 8px 10px; border-radius: 10px; background: var(--surface2); }
+.rest-timer .rest-msg { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--dim); }
+.rest-timer .rest-clock { font-family: "Barlow Condensed", sans-serif; font-size: 30px; font-weight: 700; line-height: 1; }
+.rest-timer .rest-btn { border: none; border-radius: 8px; background: var(--surface); color: var(--text); padding: 6px 10px; font-size: 13px; font-weight: 600; }
+.rest-timer.rest-done { background: var(--hot); }
+.rest-timer.rest-done .rest-msg, .rest-timer.rest-done .rest-clock { color: #fff; }
+.rest-timer.rest-done .rest-btn { background: rgba(255,255,255,0.22); color: #fff; }
 
 /* bottom sheet / modal */
 .overlay { position: fixed; inset: 0; z-index: 50; display: flex; align-items: flex-end; justify-content: center; background: rgba(0,0,0,0.6); }
