@@ -704,6 +704,12 @@ function sessionView(workout, onFinished) {
   let bwEditing = bodyWeight === null;
   let bwDraft = bodyWeight === null ? '' : String(dispW(bodyWeight));
   let bwError = '';
+  /* The /bodyweight POST now in flight, if any. Start waits for it
+   * before the refresh re-reads the workout (see the Start button
+   * below): without the wait, a save tapped just before Start lands
+   * after the bootstrap, and the re-rendered cards come back blank
+   * even though the server stored the weight (Jordan, Dec 7, 2026). */
+  let bwSavePromise = null;
   /* Next-set weight suggestions (Jordan, Dec 4, 2026): when a set is
    * checked off, the next set's weight box is pre-filled — instantly
    * with the built-in rule, then swapped for the AI coach's pick if
@@ -876,7 +882,7 @@ function sessionView(workout, onFinished) {
     bwEditing = false;
     workout.bodyWeight = lb;
     draw();
-    api.setBodyWeight(workout.id, lb).catch(() => {
+    bwSavePromise = api.setBodyWeight(workout.id, lb).catch(() => {
       bwError = "Couldn't save your body weight — it's showing here, but enter it again if it's gone after a reload.";
       draw();
     });
@@ -885,7 +891,8 @@ function sessionView(workout, onFinished) {
   /* The body-weight row rendered on every exercise card: the day's
    * value once entered (with a small Edit), otherwise the quick
    * tap-to-enter form. One row builder for all cards keeps them in
-   * lockstep by construction. */
+   * lockstep by construction — the normal cards AND the quick-edit
+   * cards (editSection), so the row never vanishes while editing. */
   function bwRow() {
     if (!bwEditing && bodyWeight !== null) {
       return h('div', { class: 'bw-row' },
@@ -966,6 +973,7 @@ function sessionView(workout, onFinished) {
             type: 'button', class: 'btn-swap', 'aria-label': `Remove ${ex.name} from this workout`,
             onclick: () => { persist(exs.filter((_, i) => i !== ei)); draw(); },
           }, 'Remove'))),
+      bwRow(),
       h('div', { style: 'margin-top:12px;display:flex;flex-direction:column;gap:8px' },
         h('div', { class: 'set-head' }, h('span', {}, 'Set'), h('span', {}, 'Target weight'), h('span', {}, 'Reps'), h('span', {})),
         ...setRows),
@@ -1093,7 +1101,18 @@ function sessionView(workout, onFinished) {
       actions.append(
         h('button', {
           type: 'button', class: 'btn-big', style: 'margin-top:0',
-          onclick: (e) => withBusy(e.currentTarget, 'Starting…', async () => { await api.startWorkout(workout.id); await refresh(); }).catch(() => {}),
+          onclick: (e) => withBusy(e.currentTarget, 'Starting…', async () => {
+            // A body-weight save still in flight when Start is tapped
+            // must land BEFORE the refresh re-reads the workout, or
+            // the re-rendered cards come back blank (Jordan, Dec 7,
+            // 2026 — the entered weight vanished on Start). A typed
+            // but unsaved value is flushed the same way, so Start
+            // never discards it.
+            if (bwEditing && String(bwDraft ?? '').trim() !== '') saveBodyWeight();
+            if (bwSavePromise) await bwSavePromise;
+            await api.startWorkout(workout.id);
+            await refresh();
+          }).catch(() => {}),
         }, 'Start workout'),
         h('button', {
           type: 'button', class: 'btn-ghost',
