@@ -57,6 +57,7 @@ const api = {
   getSubstitutions: (a) => api.call('/api/substitutions', { method: 'POST', body: a }),
   replaceExercise: (a) => api.call('/api/replace-exercise', { method: 'POST', body: a }),
   getExercises: () => api.call('/api/exercises'),
+  addCustomExercise: (a) => api.call('/api/exercises/custom', { method: 'POST', body: a }),
   resetAll: () => api.call('/api/reset', { method: 'POST', body: {} }),
   logout: () => api.call('/api/auth/logout', { method: 'POST', body: {} }),
 };
@@ -507,39 +508,129 @@ async function loadExerciseLibrary() {
 }
 
 /* A searchable sheet over the exercise library (generation library +
- * Smith-machine/cardio extras). Used by the Today screen's quick
- * edits: swap this exercise, add an exercise. */
+ * Smith-machine/cardio extras + the athlete's own custom exercises,
+ * grouped first under "Your exercises"). Used by the Today screen's
+ * quick edits: swap this exercise, add an exercise. The footer's
+ * "Create custom exercise" swaps the list for a two-field form —
+ * name + muscle group — and the new exercise is picked straight
+ * into the workout and saved to the athlete's own list server-side
+ * (Jordan, Dec 7, 2026). */
+const CUSTOM_MUSCLES = ['Chest', 'Back', 'Quads', 'Hamstrings', 'Glutes', 'Calves', 'Shoulders', 'Biceps', 'Triceps', 'Core', 'Cardio', 'Other'];
 function showExercisePicker({ heading, onPick }) {
   let query = '';
   let lib = null;
   let loadErr = '';
+  let creating = false;
+  let createName = '';
+  let createMuscle = 'Other';
+  let createErr = '';
+  let createBusy = false;
   const overlay = h('div', { class: 'overlay' });
   function close() { overlay.remove(); }
   overlay.addEventListener('click', (e) => { if (e.target === overlay) close(); });
 
   const listBox = h('div', { class: 'stack3', style: 'margin-top:12px' });
+  const footBox = h('div', {});
+
+  function pickRow(e) {
+    return h('button', {
+      type: 'button', class: 'upcoming-btn',
+      onclick: () => { close(); onPick(e); },
+    },
+      h('span', {},
+        h('span', { class: 't' }, e.name),
+        h('span', { class: 's' }, `${e.sets} × ${e.reps}`)),
+      h('span', { class: 'arrow', 'aria-hidden': 'true' }, '+'));
+  }
+  function groupLabel(text) {
+    return h('p', { class: 'dim', style: 'font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.05em;margin-top:8px' }, text);
+  }
+
+  async function submitCreate() {
+    const name = createName.trim();
+    if (!name) { createErr = 'Type the exercise name first.'; drawList(); return; }
+    createBusy = true; createErr = ''; drawList();
+    try {
+      const d = await api.addCustomExercise({ name, muscle: createMuscle });
+      const entry = d.exercise;
+      // Keep the cached library (and this sheet's copy) in step, so
+      // the new exercise is pickable everywhere without a reload.
+      if (exerciseLibraryCache && !exerciseLibraryCache.some(e => e.name.toLowerCase() === entry.name.toLowerCase())) {
+        exerciseLibraryCache.push(entry);
+      }
+      if (lib && !lib.some(e => e.name.toLowerCase() === entry.name.toLowerCase())) lib.push(entry);
+      close();
+      onPick(entry);
+    } catch (e) {
+      createBusy = false;
+      createErr = `Couldn't save it — ${e.message}`;
+      drawList();
+    }
+  }
+
+  function drawCreateForm() {
+    listBox.append(
+      h('p', { class: 'dim', style: 'font-size:14px' }, 'Your own exercise — it lands on this workout now and stays in your list for next time.'),
+      h('label', { style: 'display:block;margin-top:12px' },
+        h('span', { class: 'dim', style: 'font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:0.05em' }, 'Exercise name'),
+        h('input', {
+          class: 'input', style: 'margin-top:4px', value: createName,
+          placeholder: 'e.g. Sissy Squat', 'aria-label': 'Custom exercise name',
+          oninput: (e) => { createName = e.target.value; },
+          onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); submitCreate(); } },
+        })),
+      h('p', { class: 'dim', style: 'font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;margin-top:12px' }, 'Muscle group'),
+      h('div', { class: 'chip-row' }, CUSTOM_MUSCLES.map(m => h('button', {
+        type: 'button', class: `chip${createMuscle === m ? ' chip-on' : ''}`, 'aria-pressed': createMuscle === m,
+        onclick: () => { createMuscle = m; drawList(); },
+      }, m))),
+      createErr ? h('p', { class: 'err-text', role: 'alert', style: 'margin-top:12px' }, createErr) : null,
+      h('div', { class: 'row', style: 'margin-top:16px' },
+        h('button', {
+          type: 'button', class: 'btn-mid', disabled: createBusy,
+          onclick: () => submitCreate(),
+        }, createBusy ? 'Adding…' : 'Add to workout'),
+        h('button', {
+          type: 'button', class: 'btn-ghost',
+          onclick: () => { creating = false; createErr = ''; drawAll(); },
+        }, 'Cancel')));
+    const nameInput = listBox.querySelector('input');
+    if (nameInput) nameInput.focus();
+  }
+
   function drawList() {
     listBox.replaceChildren();
+    if (creating) { drawCreateForm(); return; }
     if (loadErr) { listBox.append(h('p', { class: 'err-text', role: 'alert' }, loadErr)); return; }
     if (!lib) { listBox.append(h('p', { class: 'dim' }, 'Loading the library…')); return; }
     const q = query.trim().toLowerCase();
     const hits = lib.filter(e => !q || e.name.toLowerCase().includes(q) || e.muscle.toLowerCase().includes(q));
-    if (!hits.length) { listBox.append(h('p', { class: 'dim' }, 'No exercises match that search.')); return; }
-    const muscles = [...new Set(hits.map(e => e.muscle))].sort();
+    if (!hits.length) {
+      listBox.append(h('p', { class: 'dim' }, 'No exercises match that search — create it as a custom exercise below.'));
+      return;
+    }
+    const customs = hits.filter(e => e.custom);
+    if (customs.length) {
+      listBox.append(groupLabel('Your exercises'));
+      for (const e of customs) listBox.append(pickRow(e));
+    }
+    const builtin = hits.filter(e => !e.custom);
+    const muscles = [...new Set(builtin.map(e => e.muscle))].sort();
     for (const m of muscles) {
-      listBox.append(h('p', { class: 'dim', style: 'font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.05em;margin-top:8px' }, m));
-      for (const e of hits.filter(x => x.muscle === m)) {
-        listBox.append(h('button', {
-          type: 'button', class: 'upcoming-btn',
-          onclick: () => { close(); onPick(e); },
-        },
-          h('span', {},
-            h('span', { class: 't' }, e.name),
-            h('span', { class: 's' }, `${e.sets} × ${e.reps}`)),
-          h('span', { class: 'arrow', 'aria-hidden': 'true' }, '+')));
-      }
+      listBox.append(groupLabel(m));
+      for (const e of builtin.filter(x => x.muscle === m)) listBox.append(pickRow(e));
     }
   }
+
+  function drawFoot() {
+    footBox.replaceChildren();
+    if (creating) return;
+    footBox.append(h('button', {
+      type: 'button', class: 'btn-mid', style: 'margin-top:16px',
+      onclick: () => { creating = true; createName = query.trim(); createErr = ''; drawAll(); },
+    }, '+ Create custom exercise'));
+  }
+  function drawAll() { drawList(); drawFoot(); }
 
   const sheet = h('div', { class: 'sheet', role: 'dialog', 'aria-label': heading },
     h('div', { class: 'row-between' },
@@ -550,14 +641,15 @@ function showExercisePicker({ heading, onPick }) {
     h('input', {
       class: 'input', placeholder: 'Search exercises…', style: 'margin-top:12px',
       'aria-label': 'Search exercises',
-      oninput: (e) => { query = e.target.value; drawList(); },
+      oninput: (e) => { query = e.target.value; if (!creating) drawList(); },
     }),
-    listBox);
+    listBox,
+    footBox);
   overlay.append(sheet);
-  drawList();
+  drawAll();
   document.body.append(overlay);
   loadExerciseLibrary()
-    .then((loaded) => { lib = loaded; drawList(); })
+    .then((loaded) => { lib = loaded; if (!creating) drawList(); })
     .catch((e) => { loadErr = `Couldn't load the library — ${e.message}`; drawList(); });
 }
 

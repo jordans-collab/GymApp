@@ -2237,13 +2237,68 @@ app.post('/api/coach/send', requireAuth, async (req, res) => {
 });
 
 /* The exercise library for the Today screen's quick-edit picker:
- * the generation library plus the Smith-machine/cardio extras. */
-app.get('/api/exercises', requireAuth, (req, res) => {
-  const shape = (e, extra) => ({
+ * the generation library plus the Smith-machine/cardio extras, plus
+ * the athlete's own custom exercises (flagged custom so the picker
+ * can group them under "Your exercises"). */
+function exerciseShape(e, extra, custom) {
+  return {
     name: e.name, muscle: e.muscle, sets: e.sets, reps: e.reps,
-    restSeconds: e.restSeconds, cue: e.cue, extra: !!extra,
+    restSeconds: e.restSeconds, cue: e.cue, extra: !!extra, custom: !!custom,
+  };
+}
+app.get('/api/exercises', requireAuth, (req, res) => {
+  const store = loadStore(req.userKey);
+  const customs = Array.isArray(store.customExercises) ? store.customExercises : [];
+  res.json({
+    exercises: [
+      ...ai.LIBRARY.map(e => exerciseShape(e, false, false)),
+      ...ai.EXTRA_LIBRARY.map(e => exerciseShape(e, true, false)),
+      ...customs.map(e => exerciseShape(e, false, true)),
+    ],
   });
-  res.json({ exercises: [...ai.LIBRARY.map(e => shape(e, false)), ...ai.EXTRA_LIBRARY.map(e => shape(e, true))] });
+});
+
+/* Add one of the athlete's own exercises to their library (Jordan,
+ * Dec 7, 2026: "I need to be able to add a custom exercise"). Entries
+ * live on the store as customExercises: [{ name, muscle, sets, reps,
+ * restSeconds, cue, createdAt }] — created lazily by this endpoint
+ * rather than in emptyStore, so stores that never use the feature
+ * keep their exact on-disk shape. It is
+ * stored on the athlete's own store, so it is theirs alone and it
+ * survives across devices and workouts; the picker serves it back
+ * through GET /api/exercises alongside the built-ins. A name that
+ * already exists — built-in or custom — returns the existing entry
+ * instead of making a duplicate, so the client can simply use what
+ * comes back. Only the name is required; the rest defaults to a
+ * plain 3 × 8-12 scheme the athlete can reshape in quick edits. */
+app.post('/api/exercises/custom', requireAuth, (req, res) => {
+  const b = req.body || {};
+  const name = typeof b.name === 'string' ? b.name.trim().replace(/\s+/g, ' ') : '';
+  if (!name || name.length > 60) {
+    return res.status(400).json({ error: 'Give the exercise a name (up to 60 characters).' });
+  }
+  const key = name.toLowerCase();
+  const builtin = [...ai.LIBRARY, ...ai.EXTRA_LIBRARY].find(e => e.name.toLowerCase() === key);
+  if (builtin) {
+    return res.json({ ok: true, existing: true, exercise: exerciseShape(builtin, ai.EXTRA_LIBRARY.includes(builtin), false) });
+  }
+  const store = loadStore(req.userKey);
+  if (!Array.isArray(store.customExercises)) store.customExercises = [];
+  const dupe = store.customExercises.find(e => e.name.toLowerCase() === key);
+  if (dupe) return res.json({ ok: true, existing: true, exercise: exerciseShape(dupe, false, true) });
+  if (store.customExercises.length >= 100) {
+    return res.status(400).json({ error: 'Your exercise list is full (100 custom exercises).' });
+  }
+  const muscles = [...new Set([...ai.LIBRARY, ...ai.EXTRA_LIBRARY].map(e => e.muscle))];
+  const muscle = muscles.includes(b.muscle) ? b.muscle : 'Other';
+  const sets = Number.isInteger(b.sets) ? Math.min(10, Math.max(1, b.sets)) : 3;
+  const reps = typeof b.reps === 'string' && b.reps.trim() ? b.reps.trim().slice(0, 12) : '8-12';
+  const restSeconds = Number.isFinite(b.restSeconds) ? Math.min(600, Math.max(0, Math.round(b.restSeconds))) : 60;
+  const cue = typeof b.cue === 'string' ? b.cue.trim().slice(0, 200) : '';
+  const entry = { name, muscle, sets, reps, restSeconds, cue, createdAt: new Date().toISOString() };
+  store.customExercises.push(entry);
+  saveStore(store);
+  res.json({ ok: true, existing: false, exercise: exerciseShape(entry, false, true) });
 });
 
 /* Merlin's door for applying a coach-style program edit directly —
