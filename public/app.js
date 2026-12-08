@@ -60,6 +60,8 @@ const api = {
   addCustomExercise: (a) => api.call('/api/exercises/custom', { method: 'POST', body: a }),
   resetAll: () => api.call('/api/reset', { method: 'POST', body: {} }),
   logout: () => api.call('/api/auth/logout', { method: 'POST', body: {} }),
+  changePassword: (current_password, new_password) => api.call('/api/auth/change-password', { method: 'POST', body: { current_password, new_password } }),
+  deleteAccount: (password) => api.call('/api/auth/delete-account', { method: 'POST', body: { password } }),
 };
 
 /* ---------- tiny DOM helpers ---------- */
@@ -103,13 +105,14 @@ function fmtDate(iso) {
   return d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
 }
 function isToday(iso) { return iso === new Date().toISOString().slice(0, 10); }
+function setsOf(ex) { return ex && Array.isArray(ex.sets) ? ex.sets : []; }
 function volumeOf(w) {
   return parseEx(w.exercisesJson).reduce(
-    (sum, ex) => sum + ex.sets.reduce((s, set) => s + (set.done ? (set.actualWeight ?? 0) * (set.actualReps ?? 0) : 0), 0), 0);
+    (sum, ex) => sum + setsOf(ex).reduce((s, set) => s + (set.done ? (set.actualWeight ?? 0) * (set.actualReps ?? 0) : 0), 0), 0);
 }
 function setsDone(w) {
   let done = 0, total = 0;
-  for (const ex of parseEx(w.exercisesJson)) for (const s of ex.sets) { total++; if (s.done) done++; }
+  for (const ex of parseEx(w.exercisesJson)) for (const s of setsOf(ex)) { total++; if (s.done) done++; }
   return { done, total };
 }
 
@@ -1347,6 +1350,8 @@ function workoutSettingsSection(data) {
     appearance: ['Auto', 'Light', 'Dark'].includes(pre.appearance) ? pre.appearance : 'Auto',
     error: '',
     pending: false,
+    curPw: '', newPw: '', newPw2: '', pwMsg: '', pwErr: '',
+    delPw: '', delErr: '', confirmDelete: false,
   };
   const root = h('div', {});
   /* The blocklist picker reads the same library as the quick-edit
@@ -1458,6 +1463,55 @@ function workoutSettingsSection(data) {
           type: 'button', class: 'btn-soft',
           onclick: async () => { try { await api.logout(); } catch { /* session gone either way */ } location.href = '/login'; },
         }, 'Sign out')),
+      section('Account',
+        h('p', { class: 'dim', style: 'font-size:14px' }, 'Change the password on this account, or delete the account and everything in it. Deleting cannot be undone.'),
+        h('label', { class: 'dim', style: 'font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:0.05em', for: 'pw-current' }, 'Current password'),
+        h('input', {
+          id: 'pw-current', type: 'password', class: 'input', style: 'margin-top:4px', autocomplete: 'current-password',
+          value: f.curPw, oninput: (e) => { f.curPw = e.target.value; },
+        }),
+        h('label', { class: 'dim', style: 'font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;display:block;margin-top:10px', for: 'pw-new' }, 'New password'),
+        h('input', {
+          id: 'pw-new', type: 'password', class: 'input', style: 'margin-top:4px', autocomplete: 'new-password',
+          placeholder: '6+ characters', value: f.newPw, oninput: (e) => { f.newPw = e.target.value; },
+        }),
+        h('label', { class: 'dim', style: 'font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;display:block;margin-top:10px', for: 'pw-new2' }, 'Confirm new password'),
+        h('input', {
+          id: 'pw-new2', type: 'password', class: 'input', style: 'margin-top:4px', autocomplete: 'new-password',
+          value: f.newPw2, oninput: (e) => { f.newPw2 = e.target.value; },
+        }),
+        h('button', {
+          type: 'button', class: 'btn-mid', style: 'margin-top:12px',
+          onclick: async (e) => {
+            f.pwErr = ''; f.pwMsg = '';
+            if (f.newPw !== f.newPw2) { f.pwErr = 'The two new passwords don\'t match.'; draw(); return; }
+            await withBusy(e.currentTarget, 'Saving…', async () => {
+              await api.changePassword(f.curPw, f.newPw);
+              f.curPw = ''; f.newPw = ''; f.newPw2 = '';
+              f.pwMsg = 'Password changed. Other signed-in devices will need the new one.';
+              draw();
+            }).catch((err) => { f.pwErr = err.message; draw(); });
+          },
+        }, 'Change password'),
+        f.pwMsg ? h('p', { class: 'dim', style: 'margin-top:8px;font-size:14px' }, f.pwMsg) : null,
+        f.pwErr ? h('p', { class: 'err-text', role: 'alert', style: 'margin-top:8px' }, f.pwErr) : null,
+        h('label', { class: 'dim', style: 'font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;display:block;margin-top:18px', for: 'del-pw' }, 'Password to delete this account'),
+        h('input', {
+          id: 'del-pw', type: 'password', class: 'input', style: 'margin-top:4px', autocomplete: 'current-password',
+          value: f.delPw, oninput: (e) => { f.delPw = e.target.value; },
+        }),
+        h('button', {
+          type: 'button', class: 'btn-ghost', style: 'margin-top:8px;color:var(--hot)',
+          onclick: async (e) => {
+            f.delErr = '';
+            if (!f.confirmDelete) { f.confirmDelete = true; draw(); return; }
+            await withBusy(e.currentTarget, 'Deleting…', async () => {
+              await api.deleteAccount(f.delPw);
+              location.href = '/login';
+            }).catch((err) => { f.confirmDelete = false; f.delErr = err.message; draw(); });
+          },
+        }, f.confirmDelete ? 'Tap again to delete this account' : 'Delete account'),
+        f.delErr ? h('p', { class: 'err-text', role: 'alert' }, f.delErr) : null),
       /* Focus + exclusions sit at the TOP of Settings (round 3):
        * they're the strongest steering the athlete has, and they
        * were buried below a dozen other sections. */
@@ -1532,8 +1586,9 @@ function workoutSettingsSection(data) {
         })),
       section('Rep style', h('div', { class: 'chip-row' },
         REP_STYLES_UI.map(r => chip(f.repStyle === r, r, () => { f.repStyle = r; draw(); })))),
-      section('Deload periods', h('div', { class: 'chip-row' },
-        DELOADS_UI.map(d => chip(f.deload === d, d, () => { f.deload = d; draw(); })))),
+      section('Deload periods', h('p', { class: 'dim', style: 'font-size:14px' }, 'Every 4th, 6th, or 8th week — counted from the day this profile was first saved — new sessions are built with about half the sets and loads about 40% lighter. None keeps every week at full weight.'),
+        h('div', { class: 'chip-row' },
+          DELOADS_UI.map(d => chip(f.deload === d, d, () => { f.deload = d; draw(); })))),
       h('section', { class: 'section' },
         h('label', { class: 'h-sec', for: 'set-limitations' }, 'Injuries or limitations'),
         h('p', { class: 'dim', style: 'font-size:14px' }, 'Anything the coach should program around.'),
@@ -1712,7 +1767,10 @@ function todayTab(data) {
   if (showing) {
     const box = h('div', { style: 'margin-top:20px' },
       h('h2', { class: 'h-workout' }, showing.title),
-      h('p', { class: 'dim', style: 'font-weight:500' }, `${showing.focus} · ${showing.dayLabel} · ${parseEx(showing.exercisesJson).length} exercises`));
+      h('p', { class: 'dim', style: 'font-weight:500' }, `${showing.focus} · ${showing.dayLabel} · ${parseEx(showing.exercisesJson).length} exercises`),
+      showing.deload ? h('div', { class: 'note-box', style: 'margin-top:12px' },
+        h('p', { style: 'font-size:16px;font-weight:700' }, 'Deload week'),
+        h('p', {}, 'This session is lighter on purpose: about half the sets, and loads about 40% under your working weights. Train it. The next block climbs again.')) : null);
     box.append(sessionView(showing, (a, share) => {
       state.adaptFlash = a;
       state.shareInfo = share || null;
@@ -1740,7 +1798,7 @@ function todayTab(data) {
         },
           h('span', {},
             h('span', { class: 't' }, w.title),
-            h('span', { class: 's' }, `${fmtDate(w.scheduledFor)} · ${w.focus} · ${sd.total} sets${w.aiNote ? ' · AI-adjusted' : ''}`)),
+            h('span', { class: 's' }, `${fmtDate(w.scheduledFor)} · ${w.focus} · ${sd.total} sets${w.deload ? ' · Deload' : ''}${w.aiNote ? ' · AI-adjusted' : ''}`)),
           h('span', { class: 'arrow', 'aria-hidden': 'true' }, '→'));
       }))));
   }
@@ -1842,17 +1900,17 @@ function programTab(data) {
 function historyCard(w) {
   const sd = setsDone(w);
   const exs = parseEx(w.exercisesJson);
-  const best = exs.flatMap(e => e.sets.filter(s => s.done && s.actualWeight).map(s => ({ name: e.name, w: s.actualWeight ?? 0, r: s.actualReps ?? 0 })))
+  const best = exs.flatMap(e => setsOf(e).filter(s => s.done && s.actualWeight).map(s => ({ name: e.name, w: s.actualWeight ?? 0, r: s.actualReps ?? 0 })))
     .sort((a, b) => b.w - a.w)[0];
   const open = state.historyOpen.includes(w.id);
   return h('article', { class: 'card' },
     h('div', { class: 'row-between', style: 'align-items:baseline' },
       h('h3', { class: 'h-ex' }, w.title),
       h('p', { class: 'dim', style: 'font-size:14px;flex-shrink:0' }, w.completedAt ? new Date(w.completedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }) : '')),
-    h('p', { class: 'dim', style: 'margin-top:4px;font-size:14px' },
-      `${sd.done}/${sd.total} sets · ${Number(dispW(volumeOf(w))).toLocaleString()} ${unit()} total volume${best ? ` · Top set: ${best.name} ${dispW(best.w)} ${unit()} × ${best.r}` : ''}`),
+      h('p', { class: 'dim', style: 'margin-top:4px;font-size:14px' },
+      `${sd.done}/${sd.total} sets · ${Number(dispW(volumeOf(w))).toLocaleString()} ${unit()} total volume${w.deload ? ' · Deload' : ''}${best ? ` · Top set: ${best.name} ${dispW(best.w)} ${unit()} × ${best.r}` : ''}`),
     h('ul', { class: 'plain' }, exs.map(e => {
-      const doneSets = e.sets.filter(s => s.done);
+      const doneSets = setsOf(e).filter(s => s.done);
       if (!doneSets.length) return h('li', { class: 'dim' }, `${e.name} — skipped`);
       const top = doneSets.reduce((a, b) => ((b.actualWeight ?? 0) > (a.actualWeight ?? 0) ? b : a));
       return h('li', { class: 'day-ex' },
@@ -1867,7 +1925,7 @@ function historyCard(w) {
       },
     }, open ? 'Hide all sets' : 'Show all sets'),
     open ? h('div', { style: 'margin-top:6px' }, exs.map(e => {
-      const rows = e.sets.map((s, i) => ({ s, i })).filter(({ s }) => s.done);
+      const rows = setsOf(e).map((s, i) => ({ s, i })).filter(({ s }) => s.done);
       if (!rows.length) return h('p', { class: 'dim', style: 'font-size:14px;margin-top:6px' }, `${e.name} — skipped`);
       return h('div', { style: 'margin-top:8px' },
         h('p', { style: 'font-weight:600;font-size:14px' }, e.name),
