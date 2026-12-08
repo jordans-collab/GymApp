@@ -27,18 +27,68 @@ const ai = require('./ai');
 const { parseGravlCsv } = require('./gravl-csv');
 
 const app = express();
-const PORT = process.env.PORT || 3000;
+/* Railway (and any reverse proxy) connects to the container over the
+ * public port and forwards the client IP in X-Forwarded-For. Trust
+ * exactly one hop so req.ip and req.secure are the visitor, not the
+ * proxy — login rate limits and the Secure cookie depend on it. */
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const IMPORT_SECRET = process.env.IMPORT_SECRET || '';
+
+/* Railway's crash mail is what you get when this process exits
+ * non-zero. Two ways that was happening:
+ *   1. The start command was `npm start`. npm is PID 1, does not
+ *      handle SIGTERM, and exits 143 when Railway stops or replaces
+ *      a deployment — every redeploy looked like a crash. The
+ *      process itself also had no SIGTERM handler, so `node server.js`
+ *      alone still exits 143. The handler at the bottom exits 0.
+ *   2. Express 4 does not catch a rejection from an async route.
+ *      Node then kills the process. A model program whose days had
+ *      no exercises array threw inside installProgram and took the
+ *      whole server down (reproduced). asyncRoute forwards those
+ *      failures to the error handler instead. */
+function asyncRoute(fn) {
+  return (req, res, next) => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
+}
+function resolvePort() {
+  const raw = process.env.PORT;
+  if (raw === undefined || String(raw).trim() === '') return 3000;
+  const n = Number(String(raw).trim());
+  if (!Number.isInteger(n) || n < 0 || n > 65535) {
+    console.error(`PORT must be an integer from 0 to 65535 (got ${JSON.stringify(raw)}). Railway sets PORT itself — remove any non-numeric PORT variable.`);
+    process.exit(1);
+  }
+  return n;
+}
+const PORT = resolvePort();
+const HOST = '0.0.0.0';
 
 const POOL = '__pool__'; // owner key for the unclaimed (pre-account) store
 const SESSION_COOKIE = 'wo_session';
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const MIN_PASSWORD_LEN = 6;
 
+app.use((req, res, next) => {
+  res.set('X-Content-Type-Options', 'nosniff');
+  res.set('Referrer-Policy', 'same-origin');
+  res.set('X-Frame-Options', 'DENY');
+  next();
+});
 app.use(express.json({ limit: '2mb' }));
 
-fs.mkdirSync(DATA_DIR, { recursive: true });
+try {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.accessSync(DATA_DIR, fs.constants.W_OK);
+} catch (e) {
+  console.error(`DATA_DIR ${DATA_DIR} is not writable (${e.message}). On Railway, add a volume and set DATA_DIR to that mount path (for example /data).`);
+  process.exit(1);
+}
+if (!process.env.DATA_DIR) {
+  console.warn('DATA_DIR is not set. Workouts will be stored next to the app, and Railway wipes that disk on every deploy. Mount a volume and set DATA_DIR to the mount path.');
+}
 const STORE_FILE = path.join(DATA_DIR, 'store.json');
 const USERS_FILE = path.join(DATA_DIR, 'users.json');
 const SESSIONS_FILE = path.join(DATA_DIR, 'sessions.json');
@@ -216,6 +266,10 @@ function effectiveProfile(p) {
     blockedExercises: cleanBlocked(p.blockedExercises) || [],
     appearance: APPEARANCE_OPTIONS.includes(p.appearance) ? p.appearance : 'Auto',
     source: p.source || 'onboarding',
+    /* Deload weeks are counted from this date. Not a generation
+     * input — generationSignature does not include it — so reading
+     * it back never rebuilds a week by itself. */
+    createdAt: typeof p.createdAt === 'string' ? p.createdAt : null,
   };
   /* The resolved access tags ride along (not a stored field): the
    * generator reads them instead of the raw equipment list when a
@@ -325,19 +379,63 @@ function safeParse(raw, fallback) {
 
 /* ---------- shared workout helpers (ported from actions.ts) ----------- */
 function toLogged(planned) {
-  return planned.map(ex => ({
-    name: ex.name,
-    muscle: ex.muscle,
-    notes: ex.notes,
-    restSeconds: ex.restSeconds,
-    sets: Array.from({ length: Math.max(1, ex.sets) }, () => ({
-      reps: ex.reps,
-      targetWeight: ex.targetWeight,
-      actualReps: null,
-      actualWeight: null,
-      done: false,
-    })),
-  }));
+  /* A model (or a hand-built import) that omits `exercises` or
+   * `sets` used to throw here — `planned.map` or Array.from(NaN) —
+   * and because the caller is an async route, that rejection killed
+   * the process. Missing pieces become a safe empty/default instead. */
+  if (!Array.isArray(planned)) return [];
+  return planned.filter(ex => ex && typeof ex.name === 'string' && ex.name.trim()).map(ex => {
+    const count = Number(ex.sets);
+    const n = Number.isFinite(count) ? Math.min(12, Math.max(1, Math.round(count))) : 3;
+    return {
+      name: String(ex.name).trim(),
+      muscle: String(ex.muscle || ''),
+      notes: String(ex.notes || ''),
+      restSeconds: Number.isFinite(ex.restSeconds) ? ex.restSeconds : 90,
+      sets: Array.from({ length: n }, () => ({
+        reps: String(ex.reps ?? '8-12'),
+        targetWeight: String(ex.targetWeight ?? 'RPE 7'),
+        actualReps: null,
+        actualWeight: null,
+        done: false,
+      })),
+    };
+  });
+}
+
+/* Deload (Workout Settings) is a real week, not a sentence in the
+ * progression rule. "Every N weeks" means week N, 2N, 3N… counted
+ * from the day the profile was created. In that week each new
+ * session is built with about half the work sets and loads about
+ * 40% lighter (numeric "NNN lb" targets only — effort cues stay). */
+const DELOAD_EVERY = { 'Every 4 weeks': 4, 'Every 6 weeks': 6, 'Every 8 weeks': 8 };
+function isDeloadDate(profile, isoDay) {
+  const n = profile ? DELOAD_EVERY[profile.deload] : 0;
+  if (!n || typeof isoDay !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(isoDay)) return false;
+  const created = profile.createdAt ? String(profile.createdAt).slice(0, 10) : '';
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(created)) return false;
+  const days = Math.round((Date.parse(`${isoDay}T12:00:00Z`) - Date.parse(`${created}T12:00:00Z`)) / 86400000);
+  if (!Number.isFinite(days) || days < 0) return false;
+  const week = Math.floor(days / 7) + 1;
+  return week % n === 0;
+}
+function lightenTarget(t) {
+  const m = String(t || '').match(/^(\d+(?:\.\d+)?)\s*lb$/i);
+  if (!m) return String(t || '');
+  return `${Math.round(parseFloat(m[1]) * 0.6 * 10) / 10} lb`;
+}
+function applyDeloadLogged(logged) {
+  const note = 'Deload week: about half the sets, loads about 40% lighter.';
+  for (const ex of logged) {
+    if (!ex || ex.muscle === 'Cardio' || ex.muscle === 'Warm-up' || ex.muscle === 'Cool-down') continue;
+    if (Array.isArray(ex.sets) && ex.sets.length > 1) {
+      ex.sets = ex.sets.slice(0, Math.max(1, Math.ceil(ex.sets.length / 2)));
+    }
+    for (const s of ex.sets || []) {
+      if (s && typeof s.targetWeight === 'string') s.targetWeight = lightenTarget(s.targetWeight);
+    }
+    ex.notes = ex.notes ? `${ex.notes} ${note}` : note;
+  }
 }
 
 function createWeekWorkouts(store, programId, gen, startOffset, opts = {}) {
@@ -351,6 +449,7 @@ function createWeekWorkouts(store, programId, gen, startOffset, opts = {}) {
    * progression evaporated when the week rolled over. Imports pass
    * no flag: their week is the athlete's real rotation, verbatim. */
   const hist = opts.seedFromHistory ? computeExerciseHistory(store) : null;
+  if (!gen || !Array.isArray(gen.days) || !gen.days.length) return [];
   const n = gen.days.length;
   const ids = [];
   /* Training days (Settings): when the athlete picked their weekdays,
@@ -370,15 +469,18 @@ function createWeekWorkouts(store, programId, gen, startOffset, opts = {}) {
     }
   }
   for (let i = 0; i < n; i++) {
-    const day = gen.days[i];
+    const day = gen.days[i] || { title: `Day ${i + 1}`, focus: '', label: `Day ${i + 1}`, exercises: [] };
     const offset = startOffset + (dayOffsets.length ? dayOffsets[i] : (n <= 1 ? i * 2 : Math.round((i * 6) / Math.max(1, n - 1))));
-    const logged = toLogged(day.exercises);
+    const logged = toLogged(day && day.exercises);
     if (hist) {
       for (const ex of logged) {
         const target = ai.progressedTargetFor({ reps: ex.sets[0] ? ex.sets[0].reps : '', muscle: ex.muscle }, hist[ex.name], opts.pace);
         if (target) for (const s of ex.sets) s.targetWeight = target;
       }
     }
+    const scheduledFor = datePlus(offset);
+    const deload = !!(opts.profile && isDeloadDate(opts.profile, scheduledFor));
+    if (deload) applyDeloadLogged(logged);
     /* Warm-up sets (Settings) become real logged sets: the day's
      * first big lift gets its two ramp sets in front of the work
      * sets, flagged so History labels them. Runs AFTER the history
@@ -405,7 +507,8 @@ function createWeekWorkouts(store, programId, gen, startOffset, opts = {}) {
       status: 'planned',
       exercisesJson: JSON.stringify(logged),
       aiNote: '',
-      scheduledFor: datePlus(offset),
+      scheduledFor,
+      deload,
       durationSec: null,
       bodyWeight: null, // the athlete's body weight that day (lb) — entered from any exercise card
       createdAt: new Date().toISOString(),
@@ -559,6 +662,7 @@ function workoutOut(w) {
     exercisesJson: w.exercisesJson, aiNote: w.aiNote, scheduledFor: w.scheduledFor,
     durationSec: w.durationSec ?? null,
     bodyWeight: w.bodyWeight ?? null,
+    deload: !!w.deload,
     completedAt: w.completedAt || null, createdAt: w.createdAt,
   };
 }
@@ -742,8 +846,42 @@ function sessionUserKey(req) {
   return users.users[key] ? key : null;
 }
 function signedIn(req) { return sessionUserKey(req) !== null; }
-function setSessionCookie(res, token) {
-  res.cookie(SESSION_COOKIE, token, { httpOnly: true, sameSite: 'lax', path: '/', maxAge: SESSION_TTL_MS });
+function sessionCookieBase(req) {
+  /* Secure only when the visitor is actually on HTTPS. Railway sets
+   * RAILWAY_ENVIRONMENT and terminates TLS at the proxy (req.secure
+   * is true because trust proxy is on). Local tests are plain HTTP,
+   * and a Secure cookie there would never be stored by a browser. */
+  const secure = !!(process.env.RAILWAY_ENVIRONMENT || (req && req.secure));
+  return { httpOnly: true, sameSite: 'lax', path: '/', ...(secure ? { secure: true } : {}) };
+}
+function setSessionCookie(res, token, req) {
+  res.cookie(SESSION_COOKIE, token, { ...sessionCookieBase(req), maxAge: SESSION_TTL_MS });
+}
+function headerSecretOk(req) {
+  const header = req.get('x-import-secret');
+  if (!IMPORT_SECRET || typeof header !== 'string') return false;
+  const a = Buffer.from(header);
+  const b = Buffer.from(IMPORT_SECRET);
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+function clientIp(req) {
+  return (req && (req.ip || (req.socket && req.socket.remoteAddress))) || 'unknown';
+}
+const LOGIN_FAILS = new Map();
+const SIGNUP_HITS = new Map();
+const AUTH_WINDOW_MS = 15 * 60 * 1000;
+function rateLimited(map, key, max) {
+  const rec = map.get(key);
+  if (!rec) return false;
+  if (Date.now() - rec.firstAt > AUTH_WINDOW_MS) { map.delete(key); return false; }
+  return rec.count >= max;
+}
+function rateHit(map, key) {
+  const now = Date.now();
+  const rec = map.get(key);
+  if (!rec || now - rec.firstAt > AUTH_WINDOW_MS) map.set(key, { count: 1, firstAt: now });
+  else rec.count++;
 }
 function requireAuth(req, res, next) {
   const key = sessionUserKey(req);
@@ -1299,6 +1437,9 @@ function restoreGravlHistory() {
  * shell kept showing the pre-makeover board after the Dec 1 deploy
  * (the same stale-view bug the investing app hit and fixed that day). */
 const NO_STORE = 'no-cache, no-store, must-revalidate';
+app.get('/healthz', (req, res) => {
+  res.json({ ok: true });
+});
 app.get('/login', (req, res) => {
   if (signedIn(req)) return res.redirect('/');
   res.set('Cache-Control', NO_STORE);
@@ -1328,6 +1469,11 @@ app.get('/api/auth/status', (req, res) => {
 });
 
 app.post('/api/auth/signup', (req, res) => {
+  const signupKey = clientIp(req);
+  if (rateLimited(SIGNUP_HITS, signupKey, 30)) {
+    return res.status(429).json({ error: 'Too many new accounts from this network — wait 15 minutes and try again.' });
+  }
+  rateHit(SIGNUP_HITS, signupKey);
   const { username, password } = req.body || {};
   const display = String(username || '').trim();
   if (!USERNAME_RE.test(display)) {
@@ -1359,7 +1505,7 @@ app.post('/api/auth/signup', (req, res) => {
     users.meta.gravlClaimedBy = key;
   }
   saveUsers(users);
-  setSessionCookie(res, createSession(key));
+  setSessionCookie(res, createSession(key), req);
   res.json({ ok: true, username: display, claimedGravl });
 });
 
@@ -1367,18 +1513,27 @@ app.post('/api/auth/login', (req, res) => {
   const { username, password } = req.body || {};
   const users = loadUsers();
   const key = usernameKey(username);
+  const failKey = `${clientIp(req)}|${key}`;
+  if (rateLimited(LOGIN_FAILS, failKey, 8)) {
+    return res.status(429).json({ error: 'Too many sign-in attempts — wait 15 minutes and try again.' });
+  }
   const rec = users.users[key];
-  if (!rec) return res.status(401).json({ error: 'No account with that username — if you already have an account, it is under your original username.' });
+  if (!rec) {
+    rateHit(LOGIN_FAILS, failKey);
+    return res.status(401).json({ error: 'No account with that username — if you already have an account, it is under your original username.' });
+  }
   if (typeof password !== 'string' || !verifyPassword(password, rec)) {
+    rateHit(LOGIN_FAILS, failKey);
     return res.status(401).json({ error: 'wrong password' });
   }
-  setSessionCookie(res, createSession(key));
+  LOGIN_FAILS.delete(failKey);
+  setSessionCookie(res, createSession(key), req);
   res.json({ ok: true, username: rec.name });
 });
 
 app.post('/api/auth/logout', (req, res) => {
   destroySession(parseCookies(req)[SESSION_COOKIE]);
-  res.clearCookie(SESSION_COOKIE, { path: '/' });
+  res.clearCookie(SESSION_COOKIE, sessionCookieBase(req));
   res.json({ ok: true });
 });
 
@@ -1393,6 +1548,11 @@ app.post('/api/auth/change-password', requireAuth, (req, res) => {
   }
   users.users[req.userKey] = { ...users.users[req.userKey], ...hashPassword(new_password), set_at: new Date().toISOString() };
   saveUsers(users);
+  /* A stolen session cookie must not survive the password change.
+   * Drop every session this account had, then sign this browser
+   * back in with a fresh one. */
+  destroyUserSessions(req.userKey);
+  setSessionCookie(res, createSession(req.userKey), req);
   res.json({ ok: true });
 });
 
@@ -1407,7 +1567,7 @@ app.post('/api/auth/delete-account', requireAuth, (req, res) => {
   saveUsers(users);
   deleteAccountStore(req.userKey);
   destroyUserSessions(req.userKey);
-  res.clearCookie(SESSION_COOKIE, { path: '/' });
+  res.clearCookie(SESSION_COOKIE, sessionCookieBase(req));
   res.json({ ok: true });
 });
 
@@ -1519,7 +1679,7 @@ function claimResetHandler({ flag, codeHash, tag }) {
     // Burn the code — permanently, on the volume.
     writeJson(flag, { used_at: new Date().toISOString(), account_was: oldName, account_now: display });
     console.log(`[${tag}] success — claim-owner login reset (${new Date().toISOString()})`);
-    setSessionCookie(res, createSession(newKey));
+    setSessionCookie(res, createSession(newKey), req);
     res.json({ ok: true, username: display });
   };
 }
@@ -1654,7 +1814,7 @@ async function installProgram(store, gen, source) {
   return prog;
 }
 
-app.post('/api/onboarding', requireAuth, async (req, res) => {
+app.post('/api/onboarding', requireAuth, asyncRoute(async (req, res) => {
   const args = req.body || {};
   if (!validOnboarding(args)) return res.status(400).json({ error: 'onboarding answers are incomplete or out of range' });
   const store0 = loadStore(req.userKey);
@@ -1715,9 +1875,9 @@ app.post('/api/onboarding', requireAuth, async (req, res) => {
   });
   saveStore(store);
   res.json({ ok: true, programName: prog.name });
-});
+}));
 
-app.post('/api/regenerate', requireAuth, async (req, res) => {
+app.post('/api/regenerate', requireAuth, asyncRoute(async (req, res) => {
   const steer = typeof (req.body || {}).steer === 'string' ? req.body.steer.slice(0, 500) : '';
   const store0 = loadStore(req.userKey);
   if (!store0.profile) return res.status(400).json({ error: 'Complete onboarding first.' });
@@ -1731,7 +1891,7 @@ app.post('/api/regenerate', requireAuth, async (req, res) => {
   const prog = await installProgram(store, gen.program, gen.source);
   saveStore(store);
   res.json({ ok: true, programName: prog.name });
-});
+}));
 
 /* ---------- settings: update the profile, rebuild the planned week ----
  * The Settings screen's save. The basics are validated exactly like
@@ -1802,7 +1962,7 @@ function generationSignature(p) {
   ]);
 }
 
-app.post('/api/profile', requireAuth, async (req, res) => {
+app.post('/api/profile', requireAuth, asyncRoute(async (req, res) => {
   const store0 = loadStore(req.userKey);
   if (!store0.profile) return res.status(400).json({ error: 'Complete onboarding first.' });
   const parsed = parseSettings(req.body || {}, effectiveProfile(store0.profile));
@@ -1831,9 +1991,21 @@ app.post('/api/profile', requireAuth, async (req, res) => {
   }
   saveStore(store);
   res.json({ ok: true, regenerated: !!gen, programName });
-});
+}));
 
 function findWorkout(store, id) { return store.workouts.find(w => w.id === Number(id)) || null; }
+
+/* The set logger posts the whole exercise list as a JSON string.
+ * Anything else — a non-array, a missing sets list, a multi-megabyte
+ * blob — used to be stored verbatim and could blank the Today screen
+ * (the client assumes every exercise has a sets array). */
+function validLoggedExercises(raw) {
+  if (typeof raw !== 'string' || raw.length > 500000) return false;
+  let v;
+  try { v = JSON.parse(raw); } catch { return false; }
+  if (!Array.isArray(v) || v.length > 40) return false;
+  return v.every(ex => ex && typeof ex.name === 'string' && ex.name.length <= 80 && Array.isArray(ex.sets) && ex.sets.length <= 20);
+}
 
 app.post('/api/workouts/:id/start', requireAuth, (req, res) => {
   const store = loadStore(req.userKey);
@@ -1849,7 +2021,9 @@ app.post('/api/workouts/:id/update', requireAuth, (req, res) => {
   const store = loadStore(req.userKey);
   const w = findWorkout(store, req.params.id);
   if (!w) return res.status(404).json({ error: 'Workout not found.' });
-  if (typeof (req.body || {}).exercisesJson !== 'string') return res.status(400).json({ error: 'exercisesJson is required' });
+  if (!validLoggedExercises(req.body && req.body.exercisesJson)) {
+    return res.status(400).json({ error: 'exercisesJson must be a JSON array of exercises, each with a name and a sets array' });
+  }
   w.exercisesJson = req.body.exercisesJson;
   saveStore(store);
   res.json({ ok: true });
@@ -1887,7 +2061,7 @@ app.post('/api/workouts/:id/bodyweight', requireAuth, (req, res) => {
  * rule when it can't. The client pre-fills the rule's answer
  * instantly and only swaps in this answer if the box is untouched,
  * so logging never waits on the model. */
-app.post('/api/workouts/:id/next-set-weight', requireAuth, async (req, res) => {
+app.post('/api/workouts/:id/next-set-weight', requireAuth, asyncRoute(async (req, res) => {
   const store = loadStore(req.userKey);
   const w = findWorkout(store, req.params.id);
   if (!w) return res.status(404).json({ error: 'Workout not found.' });
@@ -1917,9 +2091,9 @@ app.post('/api/workouts/:id/next-set-weight', requireAuth, async (req, res) => {
       weight: ai.nextSetFallbackWeight({ weight: justWeight, reps: justReps, targetReps, muscle }),
     });
   }
-});
+}));
 
-app.post('/api/workouts/:id/complete', requireAuth, async (req, res) => {
+app.post('/api/workouts/:id/complete', requireAuth, asyncRoute(async (req, res) => {
   const durationSec = Number.isInteger((req.body || {}).durationSec) ? Math.min(86400, Math.max(0, req.body.durationSec)) : 0;
   const store = loadStore(req.userKey);
   const workout = findWorkout(store, req.params.id);
@@ -1972,7 +2146,9 @@ app.post('/api/workouts/:id/complete', requireAuth, async (req, res) => {
     return res.json({ ok: true, adaptation: null });
   }
 
-  next.exercisesJson = JSON.stringify(toLogged(adapted.adaptation.nextExercises));
+  const nextLogged = toLogged(adapted && adapted.adaptation && adapted.adaptation.nextExercises);
+  if (!nextLogged.length) { saveStore(store); return res.json({ ok: true, adaptation: null }); }
+  next.exercisesJson = JSON.stringify(nextLogged);
   next.aiNote = adapted.adaptation.explanation;
   store.adjustments.push({
     id: store.nextId.adjustment++,
@@ -1992,7 +2168,7 @@ app.post('/api/workouts/:id/complete', requireAuth, async (req, res) => {
       changesJson: JSON.stringify(adapted.adaptation.changes),
     },
   });
-});
+}));
 
 app.post('/api/workouts/:id/skip', requireAuth, (req, res) => {
   const store = loadStore(req.userKey);
@@ -2174,7 +2350,7 @@ function applyProgramEdit(store, edit) {
   return { applied: true, counts, summary };
 }
 
-app.post('/api/coach/send', requireAuth, async (req, res) => {
+app.post('/api/coach/send', requireAuth, asyncRoute(async (req, res) => {
   const content = (req.body || {}).content;
   if (typeof content !== 'string' || content.length < 1 || content.length > 2000) {
     return res.status(400).json({ error: 'content must be 1-2000 characters' });
@@ -2234,7 +2410,7 @@ app.post('/api/coach/send', requireAuth, async (req, res) => {
   });
   saveStore(store);
   res.json({ ok: true, edit: editOutcome ? { applied: editOutcome.applied, summary: editOutcome.summary } : null });
-});
+}));
 
 /* The exercise library for the Today screen's quick-edit picker:
  * the generation library plus the Smith-machine/cardio extras, plus
@@ -2328,7 +2504,7 @@ app.post('/api/admin/coach-edit', (req, res) => {
  * intact, merlin-proof gone" after a deploy without signing in as
  * anyone. */
 app.get('/api/admin/accounts-summary', (req, res) => {
-  const secretOk = !!IMPORT_SECRET && req.get('x-import-secret') === IMPORT_SECRET;
+  const secretOk = headerSecretOk(req);
   const key = sessionUserKey(req);
   const claimOk = !!key && loadUsers().meta.gravlClaimedBy === key;
   if (!secretOk && !claimOk) return res.status(401).json({ error: 'not authorized' });
@@ -2380,7 +2556,7 @@ app.post('/api/coach/apply', requireAuth, (req, res) => {
   res.json({ ok: true });
 });
 
-app.post('/api/substitutions', requireAuth, async (req, res) => {
+app.post('/api/substitutions', requireAuth, asyncRoute(async (req, res) => {
   const b = req.body || {};
   if (typeof b.exerciseName !== 'string' || !b.exerciseName || typeof b.reason !== 'string' || !b.reason || b.reason.length > 300) {
     return res.status(400).json({ error: 'exerciseName and a short reason are required' });
@@ -2402,7 +2578,7 @@ app.post('/api/substitutions', requireAuth, async (req, res) => {
   } catch (e) {
     res.status(502).json({ error: `substitutions failed: ${e.message}` });
   }
-});
+}));
 
 app.post('/api/replace-exercise', requireAuth, (req, res) => {
   const b = req.body || {};
@@ -2450,7 +2626,7 @@ app.post('/api/reset', requireAuth, (req, res) => {
  * Full shape: README.md, "Gravl import". */
 function importAllowed(req) {
   if (signedIn(req)) return true;
-  if (IMPORT_SECRET && req.get('x-import-secret') === IMPORT_SECRET) return true;
+  if (headerSecretOk(req)) return true;
   return false;
 }
 // Where an import lands: a signed-in user imports into their own space;
@@ -2791,12 +2967,54 @@ app.get('/sw.js', (req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'sw.js'));
 });
 
-migrateLegacyOwner();
-consolidateOwnerAccounts();
-mergeAccountsV2();
-restoreGravlHistory();
+/* Last: turn a thrown route (including a bad JSON body) into a
+ * response. Without this, Express's default handler is fine for
+ * sync throws, but an async rejection never reaches it — and with
+ * no listener at all, Node exits. */
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  const status = Number(err.status || err.statusCode) || 500;
+  if (status >= 500) console.error('request failed:', err && (err.stack || err.message || err));
+  const message = status >= 500 ? 'Something went wrong. Try again.' : (err.message || 'Bad request');
+  res.status(status).json({ error: message });
+});
 
-app.listen(PORT, () => {
+function bootStep(name, fn) {
+  try { fn(); }
+  catch (e) { console.error(`[boot] ${name} failed — the server will still start:`, e && (e.stack || e.message || e)); }
+}
+bootStep('migrate legacy owner', migrateLegacyOwner);
+bootStep('consolidate accounts', consolidateOwnerAccounts);
+bootStep('merge accounts v2', mergeAccountsV2);
+bootStep('restore Gravl history', restoreGravlHistory);
+
+const server = app.listen(PORT, HOST, () => {
   const s = ai.aiStatus();
-  console.log(`Workout app on port ${PORT} (data: ${DATA_DIR}) — AI: ${s.live ? (s.label || `${s.provider}/${s.model}`) : 'not connected (built-in fallbacks)'}`);
+  console.log(`Workout app listening on ${HOST}:${PORT} (data: ${DATA_DIR}) — AI: ${s.live ? (s.label || `${s.provider}/${s.model}`) : 'not connected (built-in fallbacks)'}`);
+});
+server.on('error', (err) => {
+  console.error(`Failed to listen on ${HOST}:${PORT}: ${err.message}`);
+  process.exit(1);
+});
+
+/* Railway sends SIGTERM when it stops or replaces a deployment.
+ * Exiting 0 is a clean stop. Exiting 143 (the default for an
+ * unhandled SIGTERM, and what `npm start` always does) is the
+ * "Deployment crashed" email. */
+let shuttingDown = false;
+function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`Received ${signal}, closing`);
+  server.close(() => process.exit(0));
+  if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+  setTimeout(() => process.exit(0), 8000).unref();
+}
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('unhandledRejection', (err) => {
+  console.error('unhandledRejection (kept running):', err && (err.stack || err.message || err));
+});
+process.on('uncaughtException', (err) => {
+  console.error('uncaughtException (kept running):', err && (err.stack || err.message || err));
 });

@@ -912,6 +912,23 @@ function settingsBlock(profile) {
   ].filter(Boolean).join('\n');
 }
 
+/* A model JSON of the wrong shape (days with no exercises, or
+ * exercises with no numeric set count) used to pass normalizeProgram
+ * and throw inside installProgram, which killed the Node process.
+ * That is a fallback case, never a program we install. */
+function programUsable(program) {
+  if (!program || !Array.isArray(program.days) || !program.days.length) return false;
+  return program.days.every(d => {
+    if (!d || !Array.isArray(d.exercises) || !d.exercises.length) return false;
+    return d.exercises.every(e => e
+      && typeof e.name === 'string' && e.name.trim()
+      && typeof e.muscle === 'string'
+      && Number.isFinite(Number(e.sets)) && Number(e.sets) >= 1
+      && typeof e.reps === 'string' && e.reps
+      && typeof e.targetWeight === 'string');
+  });
+}
+
 async function generateProgram(profile, opts = {}) {
   if (!provider()) return { source: 'fallback', program: templateProgram(profile, opts.history || null) };
   const steer = opts.steer ? `\n- Athlete's request for this rebuild: ${opts.steer}` : '';
@@ -963,11 +980,7 @@ Build a complete weekly program with exactly ${profile.daysPerWeek} training day
       } catch { /* keep the first draft; the normalizer still enforces the split */ }
     }
     const normalized = normalizeProgram(program, profile, opts.history || null);
-    /* A well-formed JSON response of the WRONG shape (no days
-     * array) used to pass straight through normalizeProgram and
-     * crash installProgram — found by the round-2 stub tests. A bad
-     * model response is a fallback case, never a dead end. */
-    if (!normalized || !Array.isArray(normalized.days) || !normalized.days.length) {
+    if (!programUsable(normalized)) {
       return { source: 'fallback', program: templateProgram(profile, opts.history || null) };
     }
     return { source: 'ai', program: normalized };

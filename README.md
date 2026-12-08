@@ -174,22 +174,30 @@ verifying the 75 sessions, the 2026-11-30 "Lower Body + Core"
 session (Barbell Lunge 95/135/135, Leg Extension to 250), the
 Leg Press 850 / Deadlift 495 PRs, and the reconstructed rotation.
 
-## Deploy (when Jordan says go)
+## Deploy (Railway)
 
-Not deployed yet, and no GitHub repo has been created — Jordan
-creates repos himself. When he's ready:
+`railway.json` starts the app with `node server.js` (not `npm start`)
+and health-checks `GET /healthz`. The process listens on
+`0.0.0.0` and `PORT`, and exits 0 on SIGTERM so a redeploy is a
+clean stop rather than a "Deployment crashed" email.
 
-1. Create a GitHub repo (e.g. `workout-app`) and push this tree
-   (everything except `node_modules/` and `data/` — see `.gitignore`).
-2. Railway: new project → deploy from that repo (the included
-   `railway.json` sets `npm start`).
-3. Add a **volume** mounted at `/data`.
-4. Env vars: `DATA_DIR=/data`, `PORT` (Railway sets it),
-   `IMPORT_SECRET` (a long random string, for feeding imports),
-   and — to turn the AI on — `ANTHROPIC_API_KEY` (or
-   `OPENAI_API_KEY`, optional `AI_MODEL`).
-5. Feed the Gravl data: `POST /api/import/gravl-csv` with the
-   canonical CSV and the `x-import-secret` header, or copy the CSV
-   onto the volume as `/data/gravl.csv` before first boot.
-6. Open the URL on the iPhone → Share → **Add to Home Screen** →
-   open from the icon, set the password once. Done — Gravl can go.
+1. Railway project → service from this repo. If the dashboard
+   overrides the start command, set it to `node server.js`. If a
+   healthcheck path is set, use `/healthz` (the site root redirects
+   to login when nobody is signed in, so it is the wrong check).
+2. Add a **volume** and set `DATA_DIR` to that mount path
+   (for example the volume is mounted at `/data` and
+   `DATA_DIR=/data`). Without this, every deploy starts from an
+   empty disk and the workouts are gone.
+3. Do **not** set `PORT`. Railway injects it. A non-numeric PORT
+   makes the process refuse to start.
+4. Optional: `IMPORT_SECRET` (a long random string, only if you
+   still feed imports from outside the app) and, to turn the AI
+   on, `MODEL_API_KEY` or `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`
+   (optional `AI_MODEL`).
+5. The Gravl CSV ships in the repo and is restored once into the
+   claim-owner account on boot. To load a newer export instead,
+   `POST /api/import/gravl-csv` while signed in.
+6. Open the URL on the iPhone → Share → **Add to Home Screen**.
+   Sign in, and use Program → Workout Settings → Account to change
+   the password or delete the account.
