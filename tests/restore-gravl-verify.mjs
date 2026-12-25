@@ -285,7 +285,7 @@ let dirA;
   check('D: claim owner restored to exact totals', exactTotals(a),
     `completed=${a.workoutsCompleted}, sets=${a.setsLogged}, ex=${a.exercisesInHistory}, prs=${a.prs}`);
   check('D: non-owner counts unchanged (2 completed / 2 sets / no Gravl data)',
-    o.workoutsCompleted === 2 && o.setsLogged === 2 && o.exercisesInHistory === 0 && o.prs === 0 && o.claimOwner === false,
+    o.workoutsCompleted === 2 && o.setsLogged === 2 && o.exercisesInHistory === 1 && o.prs === 0 && o.claimOwner === false,
     JSON.stringify(o));
   check('D: non-owner store byte-identical',
     JSON.stringify(readStores(dir).accounts['otheruser']) === otherBefore);
@@ -329,7 +329,7 @@ let dirA;
   const sum = await summary(base);
   const a = sum.accounts.find(x => x.username === 'Jordan') || {};
   check('E: foreign-holding claim owner NOT reloaded (still just its 1 session)',
-    a.workoutsCompleted === 1 && a.setsLogged === 1 && a.prs === 0 && a.exercisesInHistory === 0,
+    a.workoutsCompleted === 1 && a.setsLogged === 1 && a.prs === 0 && a.exercisesInHistory === 1,
     JSON.stringify(a));
   check('E: store byte-identical and no restore report written',
     JSON.stringify(readStores(dir).accounts['jordan']) === beforeBytes

@@ -51,7 +51,7 @@
 @keyframes skel-pulse { from { opacity: 0.55; } to { opacity: 1; } }
 
 * { box-sizing: border-box; }
-html, body { margin: 0; padding: 0; }
+html, body { margin: 0; padding: 0; overflow-x: clip; }
 body {
   font-family: "Barlow", system-ui, sans-serif;
   background: var(--bg);
@@ -70,8 +70,8 @@ button:disabled { cursor: not-allowed; }
 .accent { color: var(--accent); }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 
-.wrap { max-width: 36rem; margin: 0 auto; padding: 20px 16px 7rem; }
-.wrap-onboard { max-width: 36rem; margin: 0 auto; padding: 24px 16px 4rem; }
+.wrap { max-width: 36rem; margin: 0 auto; padding: max(20px, env(safe-area-inset-top)) 16px calc(7rem + env(safe-area-inset-bottom)); }
+.wrap-onboard { max-width: 36rem; margin: 0 auto; padding: max(24px, env(safe-area-inset-top)) 16px 4rem; }
 
 .kicker { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.2em; color: var(--accent); margin: 0; }
 .brain-label { font-size: 14px; font-weight: 600; color: var(--dim); margin: 0 0 16px; }
@@ -134,9 +134,9 @@ textarea.input { resize: vertical; }
 .row-between { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .row-end { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; }
 
-.stats { display: flex; gap: 8px; text-align: center; }
-.stat { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 8px 12px; }
-.stat b { font-family: "Barlow Condensed", sans-serif; font-size: 30px; font-weight: 700; line-height: 1; display: block; }
+.stats { display: flex; gap: 8px; text-align: center; flex-wrap: wrap; justify-content: flex-end; }
+.stat { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 8px 12px; min-width: 4.5rem; }
+.stat b { font-family: "Barlow Condensed", sans-serif; font-size: 30px; font-weight: 700; line-height: 1; display: block; overflow-wrap: anywhere; }
 .stat span { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--dim); }
 
 .flash { margin-top: 16px; border-radius: 16px; padding: 16px; background: var(--accent-bright); color: var(--accent-ink); }
@@ -177,10 +177,10 @@ textarea.input { resize: vertical; }
 .done-btn:disabled { opacity: 0.4; }
 
 /* per-card rest timer */
-.rest-timer { display: flex; align-items: center; gap: 10px; margin-top: 10px; padding: 8px 10px; border-radius: 10px; background: var(--surface2); }
+.rest-timer { display: flex; align-items: center; gap: 10px; margin-top: 10px; padding: 8px 10px; border-radius: 10px; background: var(--surface2); flex-wrap: wrap; }
 .rest-timer .rest-msg { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--dim); }
 .rest-timer .rest-clock { font-family: "Barlow Condensed", sans-serif; font-size: 30px; font-weight: 700; line-height: 1; }
-.rest-timer .rest-btn { border: none; border-radius: 8px; background: var(--surface); color: var(--text); padding: 6px 10px; font-size: 13px; font-weight: 600; }
+.rest-timer .rest-btn { border: none; border-radius: 8px; background: var(--surface); color: var(--text); padding: 8px 10px; font-size: 13px; font-weight: 600; min-height: 2.25rem; }
 .rest-timer.rest-done { background: var(--hot); }
 .rest-timer.rest-done .rest-msg, .rest-timer.rest-done .rest-clock { color: #fff; }
 .rest-timer.rest-done .rest-btn { background: rgba(255,255,255,0.22); color: #fff; }
@@ -212,7 +212,9 @@ textarea.input { resize: vertical; }
 .msg.user { background: var(--accent-bright); color: var(--accent-ink); }
 .msg.assistant { background: var(--surface); border: 1px solid var(--border); }
 .msg .applied { margin-top: 8px; font-size: 14px; font-weight: 700; color: var(--accent); }
-.coach-bar { position: sticky; bottom: 4.5rem; background: var(--bg); padding: 4px 0 8px; }
+.coach-wrap { padding-bottom: 1rem; }
+.coach-thread { padding-bottom: 11rem; }
+.coach-bar { position: sticky; bottom: calc(4.5rem + env(safe-area-inset-bottom)); background: var(--bg); padding: 4px 0 8px; z-index: 30; }
 .quick-chip {
   flex-shrink: 0; border-radius: 999px; border: 1px solid var(--border); background: var(--surface);
   padding: 8px 12px; font-size: 13px; font-weight: 600;
@@ -233,22 +235,25 @@ textarea.input { resize: vertical; }
 }
 .nav-inner { max-width: 36rem; margin: 0 auto; display: flex; padding: 0 4px; }
 .nav button {
-  flex: 1 1 0; min-width: 0; padding: 8px 2px; background: none; border: none;
+  flex: 1 1 0; min-width: 0; padding: 10px 2px; background: none; border: none;
   font-family: "Barlow Condensed", sans-serif; font-size: 18px; font-weight: 700;
   text-transform: uppercase; letter-spacing: 0; color: var(--dim);
-  white-space: nowrap;
+  white-space: nowrap; min-height: 44px;
 }
-@media (max-width: 380px) { .nav button { font-size: 16px; } }
+@media (max-width: 380px) { .nav button { font-size: 15px; } }
 .nav button.on { color: var(--accent); }
 
 /* login */
-.login-wrap { max-width: 32rem; margin: 0 auto; padding: 24px 16px 56px; }
+.login-wrap { max-width: 32rem; margin: 0 auto; padding: max(24px, env(safe-area-inset-top)) 16px 56px; }
 .login-card { background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 20px 16px; margin-bottom: 16px; }
 .login-card h2 { font-family: "Barlow Condensed", sans-serif; font-size: 30px; font-weight: 700; text-transform: uppercase; margin: 0 0 4px; line-height: 1; }
 .login-card p { color: var(--dim); font-size: 15px; margin: 4px 0 10px; }
 .login-card label { display: block; font-size: 12px; color: var(--dim); text-transform: uppercase; letter-spacing: 0.07em; margin: 10px 0 4px; }
-.login-card input[type="password"] { width: 100%; padding: 13px; font-size: 16px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg); color: var(--text); }
-.login-go { width: 100%; margin-top: 14px; padding: 14px 0; font-size: 17px; font-weight: 700; border-radius: 12px; border: none; background: var(--accent-bright); color: var(--accent-ink); }
+.login-card input[type="password"],
+.login-card input[type="text"] { width: 100%; padding: 13px; font-size: 16px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg); color: var(--text); }
+.login-go { width: 100%; margin-top: 14px; padding: 14px 0; font-size: 17px; font-weight: 700; border-radius: 12px; border: none; background: var(--accent-bright); color: var(--accent-ink); min-height: 48px; }
+.login-card .row .btn-soft { margin-top: 0; min-height: 48px; }
+.login-card .row .btn-soft.chip-on { background: var(--accent-bright); color: var(--accent-ink); }
 .login-go:disabled { opacity: 0.55; }
 .login-err { color: var(--hot); font-size: 14px; font-weight: 700; margin-top: 10px; min-height: 18px; }
 
@@ -263,10 +268,15 @@ textarea.input { resize: vertical; }
 .profile-grid .v { font-weight: 600; margin-top: 2px; }
 
 .day-ex { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; font-size: 15px; }
-.day-ex .n { font-weight: 500; }
+.day-ex .n { font-weight: 500; min-width: 0; }
 .day-ex .m { color: var(--dim); font-size: 14px; }
-.day-ex .r { font-weight: 600; flex-shrink: 0; }
+.day-ex .r { font-weight: 600; flex-shrink: 0; text-align: right; }
 .day-ex .r span { color: var(--dim); font-weight: 500; }
+@media (max-width: 480px) {
+  .day-ex { flex-direction: column; align-items: flex-start; gap: 2px; }
+  .day-ex .r { text-align: left; flex-shrink: 1; white-space: normal; }
+  .row-end { flex-wrap: wrap; }
+}
 ul.plain { margin: 12px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; }
 
 .center-msg { padding: 64px 16px; text-align: center; }
