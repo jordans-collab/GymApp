@@ -606,6 +606,8 @@ console.log('— settings (Gravl-style training settings, all wired) —');
     check('settings: one workout logged', r.status === 200);
     r = await a('GET', '/api/bootstrap');
     const historyBefore = r.json.workouts.filter(w => w.status === 'completed').length;
+    const prsBefore = JSON.stringify(r.json.prs);
+    const exerciseHistoryBefore = JSON.stringify(r.json.exerciseHistory);
     check('settings: history holds the finished workout', historyBefore === 1);
 
     // The big save: new goal, 4 days, 45 min, PPL split, structure on.
@@ -627,7 +629,7 @@ console.log('— settings (Gravl-style training settings, all wired) —');
     const planned = r.json.workouts.filter(w => w.status === 'planned');
     check('settings: planned week matches the new days/week', planned.length === 4, `got ${planned.length}`);
     check('settings: completed history untouched', r.json.workouts.filter(w => w.status === 'completed').length === historyBefore);
-    check('settings: PRs and exercise history untouched', r.json.prs.length === 0 && Object.keys(r.json.exerciseHistory).length === 0);
+    check('settings: PRs and exercise history untouched', JSON.stringify(r.json.prs) === prsBefore && JSON.stringify(r.json.exerciseHistory) === exerciseHistoryBefore);
 
     const days = planned.map(w => ({ w, exs: JSON.parse(w.exercisesJson) }));
     check('settings: warmup leads every generated day', days.every(({ exs }) => exs.length > 0 && /Warm-Up/.test(exs[0].name)),

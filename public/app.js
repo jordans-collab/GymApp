@@ -22,8 +22,12 @@ const api = {
     let r;
     try {
       r = await fetch(path, {
-        headers: { 'Content-Type': 'application/json' },
         ...fetchOpts,
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Timezone': Intl.DateTimeFormat().resolvedOptions().timeZone || '',
+          ...(fetchOpts.headers || {}),
+        },
         body: fetchOpts.body !== undefined ? JSON.stringify(fetchOpts.body) : undefined,
         signal: ctl.signal,
       });
@@ -104,7 +108,27 @@ function fmtDate(iso) {
   const d = new Date(`${iso}T12:00:00`);
   return d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
 }
-function isToday(iso) { return iso === new Date().toISOString().slice(0, 10); }
+function localYmd(d = new Date()) {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+function isToday(iso) { return iso === localYmd(); }
+const MAX_SET_WEIGHT_LB = 2000;
+const MAX_SET_REPS = 200;
+function parseLoggedWeight(raw) {
+  if (raw === '' || raw === null || raw === undefined) return null;
+  const lb = toLb(raw);
+  if (!Number.isFinite(lb) || lb < 0 || lb > MAX_SET_WEIGHT_LB) return undefined;
+  return Math.round(lb * 10) / 10;
+}
+function parseLoggedReps(raw) {
+  if (raw === '' || raw === null || raw === undefined) return null;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0 || n > MAX_SET_REPS) return undefined;
+  return n;
+}
 function setsOf(ex) { return ex && Array.isArray(ex.sets) ? ex.sets : []; }
 function volumeOf(w) {
   return parseEx(w.exercisesJson).reduce(
@@ -1069,22 +1093,45 @@ function sessionView(workout, onFinished) {
                 'aria-label': `${ex.name} set ${si + 1} weight in ${unit() === 'kg' ? 'kilograms' : 'pounds'}`,
                 placeholder: (convTarget(s.targetWeight || '') || '').replace(/[^0-9.]/g, '') || '—',
                 value: s.actualWeight === null || s.actualWeight === undefined ? '' : dispW(s.actualWeight), disabled: controlsOff,
-                onchange: (e) => patchSet(ei, si, { actualWeight: e.target.value === '' ? null : toLb(e.target.value) }),
+                onfocus: (e) => { try { e.target.select(); } catch { /* some mobile browsers */ } },
+                oninput: (e) => {
+                  const raw = e.target.value;
+                  if (raw !== '' && parseLoggedWeight(raw) === undefined) {
+                    e.target.value = s.actualWeight === null || s.actualWeight === undefined ? '' : dispW(s.actualWeight);
+                    return;
+                  }
+                  patchSet(ei, si, { actualWeight: raw === '' ? null : raw }, false, true);
+                },
               }),
               h('input', {
                 type: 'number', inputmode: 'numeric', class: 'set-input tnum',
                 'aria-label': `${ex.name} set ${si + 1} reps done`,
                 placeholder: s.reps, value: s.actualReps ?? '', disabled: controlsOff,
-                onchange: (e) => patchSet(ei, si, { actualReps: e.target.value === '' ? null : Number(e.target.value) }),
+                onfocus: (e) => { try { e.target.select(); } catch { /* some mobile browsers */ } },
+                oninput: (e) => {
+                  const raw = e.target.value;
+                  if (raw !== '' && parseLoggedReps(raw) === undefined) {
+                    e.target.value = s.actualReps ?? '';
+                    return;
+                  }
+                  patchSet(ei, si, { actualReps: raw === '' ? null : raw }, false, true);
+                },
               }),
               h('button', {
                 type: 'button', class: `done-btn${s.done ? ' on' : ''}`,
                 'aria-label': `Mark ${ex.name} set ${si + 1} done`, 'aria-pressed': s.done, disabled: controlsOff,
-                onclick: () => patchSet(ei, si, {
-                  done: !s.done,
-                  actualReps: s.actualReps ?? (parseInt(s.reps, 10) || null),
-                  actualWeight: s.actualWeight,
-                }, !s.done),
+                onclick: () => {
+                  /* Read the live set, not the closure from the last
+                   * draw: typing no longer rebuilds the card, so the
+                   * closed-over set is stale and would wipe the
+                   * weight/reps the athlete just entered. */
+                  const cur = (exs[ei] && exs[ei].sets[si]) || s;
+                  patchSet(ei, si, {
+                    done: !cur.done,
+                    actualReps: cur.actualReps ?? (parseInt(cur.reps, 10) || null),
+                    actualWeight: cur.actualWeight,
+                  }, !cur.done);
+                },
               }, '✓'));
             return row;
           })),
@@ -1142,6 +1189,7 @@ function sessionView(workout, onFinished) {
               exercises: exs,
               durationSec: durSec,
             });
+            window.scrollTo(0, 0);
           } catch (err) {
             fin.disabled = false;
             fin.textContent = `Finish workout · ${done}/${total} sets`;
@@ -1212,17 +1260,32 @@ function sessionView(workout, onFinished) {
     }).catch(() => { /* the rule's answer is already in the box */ });
   }
 
-  function patchSet(ei, si, patch, openTimer = false) {
+  function patchSet(ei, si, patch, openTimer = false, fromTyping = false) {
     ensureStarted();
+    const nextPatch = { ...patch };
+    if (fromTyping && patch.actualWeight !== undefined) {
+      const parsed = parseLoggedWeight(patch.actualWeight);
+      if (parsed === undefined) return; // keep the previous valid value
+      nextPatch.actualWeight = parsed;
+    }
+    if (fromTyping && patch.actualReps !== undefined) {
+      const parsed = parseLoggedReps(patch.actualReps);
+      if (parsed === undefined) return;
+      nextPatch.actualReps = parsed;
+    }
     // Typing a weight by hand takes the box out of suggestion land.
-    if (patch.actualWeight !== undefined && patch.done === undefined) suggestedSets.delete(`${ei}:${si}`);
-    const next = exs.map((ex, i) => i !== ei ? ex : { ...ex, sets: ex.sets.map((s, j) => j !== si ? s : { ...s, ...patch }) });
+    if (nextPatch.actualWeight !== undefined && nextPatch.done === undefined) suggestedSets.delete(`${ei}:${si}`);
+    const next = exs.map((ex, i) => i !== ei ? ex : { ...ex, sets: ex.sets.map((s, j) => j !== si ? s : { ...s, ...nextPatch }) });
     persist(next);
     // Checking a set off starts that exercise's own rest timer on
     // its card (Settings toggles honored inside startRestTimer).
     if (openTimer) startRestTimer(ei);
-    if (patch.done === true) maybeSuggestNext(ei, si);
-    draw();
+    if (nextPatch.done === true) maybeSuggestNext(ei, si);
+    /* Typing must NOT rebuild the card. A redraw on the weight/reps
+     * change event destroyed the ✓ button before the tap landed, so
+     * the first Done tap after typing did nothing — and moving from
+     * weight to reps dropped the keyboard mid-set. */
+    if (!fromTyping) draw();
   }
 
   // An adopted draft re-syncs to the server on open.
@@ -1235,8 +1298,8 @@ function sessionView(workout, onFinished) {
 const QUICK = ['Why is this exercise in my program?', 'My shoulder is sore today — adjust my next workout', 'No barbell available today', 'Swap my hardest lift for something easier on my back'];
 
 function coachView(messages) {
-  const wrap = h('div', { style: 'display:flex;flex-direction:column' });
-  const list = h('div', { style: 'display:flex;flex-direction:column;gap:12px;padding-bottom:16px' });
+  const wrap = h('div', { class: 'coach-wrap', style: 'display:flex;flex-direction:column' });
+  const list = h('div', { class: 'coach-thread', style: 'display:flex;flex-direction:column;gap:12px;padding-bottom:16px' });
   let draft = '';
   let sending = false;
 
@@ -1265,7 +1328,19 @@ function coachView(messages) {
     }
     if (sending) list.append(h('p', { class: 'dim', style: 'font-size:14px' }, 'Coach is thinking…'));
     wrap.replaceChildren(list, bar);
-    list.lastElementChild?.scrollIntoView({ behavior: 'smooth' });
+    /* Keep the newest bubble above the sticky composer and the
+     * bottom nav. scrollIntoView alone left the reply tucked under
+     * the input bar on a phone. */
+    requestAnimationFrame(() => {
+      const last = list.lastElementChild;
+      if (!last) return;
+      const nav = document.querySelector('.nav');
+      const barH = bar.getBoundingClientRect().height;
+      const navH = nav ? nav.getBoundingClientRect().height : 56;
+      const limit = window.innerHeight - barH - navH - 28;
+      const overflow = last.getBoundingClientRect().bottom - limit;
+      if (overflow > 0) window.scrollBy(0, overflow);
+    });
   }
 
   async function send(content) {
@@ -1682,10 +1757,10 @@ function todayTab(data) {
   const weekStart = new Date(); weekStart.setDate(weekStart.getDate() - 6);
   const doneThisWeek = completed.filter(w => w.completedAt && new Date(w.completedAt) >= weekStart);
   const weekVolume = doneThisWeek.reduce((s, w) => s + volumeOf(w), 0);
-  const daySet = new Set(completed.map(w => (w.completedAt ?? '').slice(0, 10)));
+  const daySet = new Set(completed.map(w => w.completedAt ? localYmd(new Date(w.completedAt)) : '').filter(Boolean));
   let streak = 0; const cursor = new Date();
-  if (!daySet.has(cursor.toISOString().slice(0, 10))) cursor.setDate(cursor.getDate() - 1);
-  while (daySet.has(cursor.toISOString().slice(0, 10))) { streak++; cursor.setDate(cursor.getDate() - 1); }
+  if (!daySet.has(localYmd(cursor))) cursor.setDate(cursor.getDate() - 1);
+  while (daySet.has(localYmd(cursor))) { streak++; cursor.setDate(cursor.getDate() - 1); }
 
   const frag = h('div', {});
   frag.append(h('div', { class: 'row-end' },
@@ -2060,7 +2135,7 @@ function adminTab(data) {
           a.username,
           a.current ? h('span', { class: 'dim', style: 'font-weight:400;font-size:14px' }, ' — this account') : null),
         a.claimOwner
-          ? h('p', { class: 'dim', style: 'font-size:14px' }, 'Holds the Gravl history claim — the account that survived the merge')
+          ? h('p', { class: 'dim', style: 'font-size:14px' }, 'Owner account — first signup on this app, holds the history claim')
           : null,
         h('p', { class: 'dim', style: 'margin-top:4px;font-size:14px' }, countsText(a)),
         h('p', { class: 'dim', style: 'font-size:14px' }, a.programName ? `Program: ${a.programName}` : 'No program'))))));

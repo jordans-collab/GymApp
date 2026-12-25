@@ -5,10 +5,13 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "test": "node tests/smoke.mjs && node tests/deploy-verify.mjs"
+    "test": "node tests/smoke.mjs && node tests/deploy-verify.mjs && node tests/bodyweight-verify.mjs && node tests/mobile-reliability-verify.mjs"
   },
   "dependencies": {
     "express": "^4.18.2"
+  },
+  "devDependencies": {
+    "jsdom": "^31.3.0"
   },
   "engines": {
     "node": ">=18.0.0"

@@ -715,7 +715,11 @@ function templateProgram(profile, history = null) {
     return { label: d.label, title: d.title, focus: d.focus, exercises };
   });
   const splitNames = days.map(d => d.title).join(' · ');
-  const splitNote = profile.split && profile.split !== 'Auto' ? ` Built on your chosen split: ${profile.split}.` : '';
+  const splitLabel = profile.split === 'Body Part Split' ? 'Bro split'
+    : profile.split === 'Push, Pull, Legs, Upper, Lower' ? 'Push/Pull/Legs + Upper/Lower'
+    : profile.split === 'Custom' ? 'your custom days'
+    : String(profile.split || '').replace(/, /g, '/');
+  const splitNote = profile.split && profile.split !== 'Auto' ? ` Built on your chosen split: ${splitLabel}.` : '';
   const accessNote = profile.equipmentAccess && profile.equipmentAccess !== 'Full gym'
     ? ` Built for your access setting — ${profile.equipmentAccess.toLowerCase()} only.` : '';
   const deloadRule = profile.deload && profile.deload !== 'None'

@@ -75,23 +75,28 @@ function render(mode) {
       if (pw.value !== pw2.value) { msg.textContent = 'The two passwords don\'t match.'; return; }
       btn.disabled = true;
       const payload = JSON.stringify({ code: code.value, username: user.value, password: pw.value });
-      let r = await fetch('/api/auth/claim-reset-v2', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: payload,
-      });
-      if (r.status === 401) {
-        /* The newest code is tried first; an earlier code that was
-         * never used still works at the original door. Only a
-         * "code not right" answer falls through — a used code's
-         * answer stands. */
-        r = await fetch('/api/auth/claim-reset', {
+      try {
+        let r = await fetch('/api/auth/claim-reset-v2', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: payload,
         });
+        if (r.status === 401) {
+          /* The newest code is tried first; an earlier code that was
+           * never used still works at the original door. Only a
+           * "code not right" answer falls through — a used code's
+           * answer stands. */
+          r = await fetch('/api/auth/claim-reset', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: payload,
+          });
+        }
+        const d = await r.json().catch(() => ({}));
+        if (r.ok) location.href = '/';
+        else { btn.disabled = false; msg.textContent = d.error || 'Something went wrong.'; }
+      } catch {
+        btn.disabled = false;
+        msg.textContent = 'Could not reach the app — check your connection and try again.';
       }
-      const d = await r.json().catch(() => ({}));
-      if (r.ok) location.href = '/';
-      else { btn.disabled = false; msg.textContent = d.error || 'Something went wrong.'; }
     };
     pw2.addEventListener('keydown', e => { if (e.key === 'Enter') btn.click(); });
     c.appendChild(btn);
@@ -107,8 +112,8 @@ function render(mode) {
   const tabs = el('div', 'row');
   tabs.style.gap = '8px';
   tabs.style.marginBottom = '14px';
-  const signInTab = el('button', mode === 'signin' ? 'login-go' : 'btn-soft', 'Sign in');
-  const signUpTab = el('button', mode === 'signup' ? 'login-go' : 'btn-soft', 'Create account');
+  const signInTab = el('button', mode === 'signin' ? 'btn-soft chip-on' : 'btn-soft', 'Sign in');
+  const signUpTab = el('button', mode === 'signup' ? 'btn-soft chip-on' : 'btn-soft', 'Create account');
   signInTab.style.flex = '1'; signUpTab.style.flex = '1';
   signInTab.onclick = () => render('signin');
   signUpTab.onclick = () => render('signup');
@@ -134,13 +139,19 @@ function render(mode) {
     btn.onclick = async () => {
       msg.textContent = '';
       if (pw.value !== pw2.value) { msg.textContent = 'The two passwords don\'t match.'; return; }
-      const r = await fetch('/api/auth/signup', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: user.value, password: pw.value }),
-      });
-      const d = await r.json().catch(() => ({}));
-      if (r.ok) location.href = '/';
-      else msg.textContent = d.error || 'Something went wrong.';
+      btn.disabled = true;
+      try {
+        const r = await fetch('/api/auth/signup', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: user.value, password: pw.value }),
+        });
+        const d = await r.json().catch(() => ({}));
+        if (r.ok) location.href = '/';
+        else { btn.disabled = false; msg.textContent = d.error || 'Something went wrong.'; }
+      } catch {
+        btn.disabled = false;
+        msg.textContent = 'Could not reach the app — check your connection and try again.';
+      }
     };
     pw2.addEventListener('keydown', e => { if (e.key === 'Enter') btn.click(); });
     c.appendChild(btn);
@@ -148,13 +159,19 @@ function render(mode) {
     const btn = el('button', 'login-go', 'Sign in');
     btn.onclick = async () => {
       msg.textContent = '';
-      const r = await fetch('/api/auth/login', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: user.value, password: pw.value }),
-      });
-      const d = await r.json().catch(() => ({}));
-      if (r.ok) location.href = '/';
-      else msg.textContent = d.error || 'Something went wrong.';
+      btn.disabled = true;
+      try {
+        const r = await fetch('/api/auth/login', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: user.value, password: pw.value }),
+        });
+        const d = await r.json().catch(() => ({}));
+        if (r.ok) location.href = '/';
+        else { btn.disabled = false; msg.textContent = d.error || 'Something went wrong.'; }
+      } catch {
+        btn.disabled = false;
+        msg.textContent = 'Could not reach the app — check your connection and try again.';
+      }
     };
     pw.addEventListener('keydown', e => { if (e.key === 'Enter') btn.click(); });
     c.appendChild(btn);
@@ -168,11 +185,18 @@ function render(mode) {
 }
 
 async function init() {
-  const r = await fetch('/api/auth/status');
-  const d = await r.json();
-  if (d.me) { location.href = '/'; return; }
-  window.__hasAccounts = !!d.hasAccounts;
-  render(d.hasAccounts ? 'signin' : 'signup');
+  try {
+    const r = await fetch('/api/auth/status');
+    const d = await r.json();
+    if (d.me) { location.href = '/'; return; }
+    window.__hasAccounts = !!d.hasAccounts;
+    render(d.hasAccounts ? 'signin' : 'signup');
+  } catch {
+    window.__hasAccounts = true;
+    render('signin');
+    const msg = document.querySelector('.login-err');
+    if (msg) msg.textContent = 'Could not reach the app — check your connection and try again.';
+  }
 }
 
 init();

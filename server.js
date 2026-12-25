@@ -77,6 +77,10 @@ app.use((req, res, next) => {
   res.set('X-Frame-Options', 'DENY');
   next();
 });
+app.use((req, res, next) => {
+  const tz = validTimeZone(req.get('x-timezone')) || validTimeZone(process.env.TZ) || 'UTC';
+  tzStore.run(tz, next);
+});
 app.use(express.json({ limit: '2mb' }));
 
 try {
@@ -368,10 +372,36 @@ function activeProgram(store) {
   const act = store.programs.filter(p => p.isActive);
   return act.length ? act[act.length - 1] : null;
 }
+/* Calendar dates follow the athlete's phone, not UTC. A US evening
+ * session used to land on tomorrow's UTC date, so Today, streak, and
+ * the planned week disagreed with the day on the gym clock. The
+ * client sends its IANA zone on every API call; boot/import paths
+ * with no request keep the process zone (UTC on Railway). */
+const { AsyncLocalStorage } = require('async_hooks');
+const tzStore = new AsyncLocalStorage();
+function validTimeZone(tz) {
+  if (typeof tz !== 'string' || !tz || tz.length > 80) return '';
+  try { Intl.DateTimeFormat('en-US', { timeZone: tz }).format(new Date()); return tz; }
+  catch { return ''; }
+}
+function currentTimeZone() {
+  return tzStore.getStore() || validTimeZone(process.env.TZ) || 'UTC';
+}
+function ymdInZone(date, tz) {
+  const zone = validTimeZone(tz) || currentTimeZone();
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit',
+    }).format(date);
+  } catch {
+    return date.toISOString().slice(0, 10);
+  }
+}
 function datePlus(days) {
-  const d = new Date();
-  d.setDate(d.getDate() + days);
-  return d.toISOString().slice(0, 10);
+  const today = ymdInZone(new Date(), currentTimeZone());
+  const [y, m, d] = today.split('-').map(Number);
+  const noonUtc = new Date(Date.UTC(y, m - 1, d + Number(days || 0), 12));
+  return noonUtc.toISOString().slice(0, 10);
 }
 function safeParse(raw, fallback) {
   try { return JSON.parse(raw); } catch { return fallback; }
@@ -698,7 +728,7 @@ function accountDataSummary(store) {
     workoutsCompleted: completed.length,
     workoutsTotal: store.workouts.length,
     setsLogged,
-    exercisesInHistory: Object.keys(store.exerciseHistory || {}).length,
+    exercisesInHistory: Object.keys(computeExerciseHistory(store)).length,
     prs: (store.prs || []).length,
     programName: prog ? prog.name : null,
     hasProgram: (store.programs || []).length > 0,
@@ -1075,7 +1105,7 @@ function storeCountsV2(store) {
     workoutsTotal: store.workouts.length,
     completed: completed.length,
     sets,
-    exerciseHistory: Object.keys(store.exerciseHistory || {}).length,
+    exerciseHistory: Object.keys(computeExerciseHistory(store)).length,
     prs: (store.prs || []).length,
     hasProgram: (store.programs || []).length > 0,
     hasProfile: !!store.profile,
@@ -1999,12 +2029,53 @@ function findWorkout(store, id) { return store.workouts.find(w => w.id === Numbe
  * Anything else — a non-array, a missing sets list, a multi-megabyte
  * blob — used to be stored verbatim and could blank the Today screen
  * (the client assumes every exercise has a sets array). */
+const MAX_SET_WEIGHT_LB = 2000;
+const MAX_SET_REPS = 200;
 function validLoggedExercises(raw) {
   if (typeof raw !== 'string' || raw.length > 500000) return false;
   let v;
   try { v = JSON.parse(raw); } catch { return false; }
   if (!Array.isArray(v) || v.length > 40) return false;
-  return v.every(ex => ex && typeof ex.name === 'string' && ex.name.length <= 80 && Array.isArray(ex.sets) && ex.sets.length <= 20);
+  return v.every(ex => {
+    if (!ex || typeof ex.name !== 'string' || ex.name.length > 80 || !Array.isArray(ex.sets) || ex.sets.length > 20) return false;
+    return ex.sets.every(s => {
+      if (!s || typeof s !== 'object') return false;
+      if (s.actualWeight !== null && s.actualWeight !== undefined && s.actualWeight !== '') {
+        const w = Number(s.actualWeight);
+        if (!Number.isFinite(w) || w < 0 || w > MAX_SET_WEIGHT_LB) return false;
+      }
+      if (s.actualReps !== null && s.actualReps !== undefined && s.actualReps !== '') {
+        const r = Number(s.actualReps);
+        if (!Number.isFinite(r) || r < 0 || r > MAX_SET_REPS) return false;
+      }
+      return true;
+    });
+  });
+}
+function recordSessionBests(store, workout) {
+  if (!store.prs) store.prs = [];
+  const date = String(workout.completedAt || workout.createdAt || '').slice(0, 10);
+  for (const ex of safeParse(workout.exercisesJson, [])) {
+    const done = (ex.sets || []).filter(s => s && s.done && Number(s.actualWeight) > 0);
+    if (!done.length || !ex.name) continue;
+    const top = done.reduce((a, b) => {
+      const bw = Number(b.actualWeight) || 0;
+      const aw = Number(a.actualWeight) || 0;
+      if (bw > aw) return b;
+      if (bw === aw && (Number(b.actualReps) || 0) > (Number(a.actualReps) || 0)) return b;
+      return a;
+    });
+    const weight = Math.round(Number(top.actualWeight) * 10) / 10;
+    const reps = Number.isFinite(Number(top.actualReps)) ? Number(top.actualReps) : null;
+    const existing = store.prs.find(p => p.exercise === ex.name);
+    if (!existing) store.prs.push({ exercise: ex.name, weight, reps, date });
+    else if (weight > existing.weight || (weight === existing.weight && (reps || 0) > (existing.reps || 0))) {
+      existing.weight = weight;
+      existing.reps = reps;
+      existing.date = date;
+    }
+  }
+  store.exerciseHistory = computeExerciseHistory(store);
 }
 
 app.post('/api/workouts/:id/start', requireAuth, (req, res) => {
@@ -2101,6 +2172,7 @@ app.post('/api/workouts/:id/complete', requireAuth, asyncRoute(async (req, res) 
   workout.status = 'completed';
   workout.completedAt = new Date().toISOString();
   workout.durationSec = durationSec || null;
+  recordSessionBests(store, workout);
 
   // Find or create the next planned workout (new week cloned from the
   // program when this week is done) — same flow as the Space.
@@ -2521,7 +2593,7 @@ app.get('/api/admin/accounts-summary', (req, res) => {
       workoutsTotal: s.workouts.length,
       workoutsCompleted: completed.length,
       setsLogged,
-      exercisesInHistory: Object.keys(s.exerciseHistory || {}).length,
+      exercisesInHistory: Object.keys(computeExerciseHistory(s)).length,
       prs: (s.prs || []).length,
       hasProfile: !!s.profile,
       hasProgram: (s.programs || []).length > 0,
