@@ -37,6 +37,7 @@
  *                                        same contract the Space had)
  *   coachReply(input)                -> { source, reply, actionType, updatedExercises }
  *   substitutions(input)             -> { source, alternatives }
+ *   generateMealPlan(input)          -> { source, plan }
  *
  * Shapes (identical to the Space's zod schemas):
  *   PlannedExercise { name, muscle, sets, reps, targetWeight, restSeconds, notes }
@@ -1044,15 +1045,16 @@ async function coachReply(input) {
       edit: null,
     };
   }
-  const { profile, program, target, targetDesc, recentDoneText, convoText, historyDigestText } = input;
-  const prompt = `You are the athlete's personal AI coach inside their workout app. Be direct, knowledgeable, and brief — a few short paragraphs max, plain language, no hype.
+  const { profile, program, target, targetDesc, recentDoneText, convoText, historyDigestText, nutritionText } = input;
+  const prompt = `You are the athlete's personal AI coach inside their workout and meal-prep app. Be direct, knowledgeable, and brief — a few short paragraphs max, plain everyday language, no hype. Coach training AND food together.
 
-ATHLETE: goal ${profile?.goal ?? '—'}, experience ${profile?.experience ?? '—'}, equipment ${((profile && profile.equipment) || []).join(', ') || 'full gym'}, limitations: ${profile?.limitations || 'none reported'}.
+ATHLETE: training goal ${profile?.goal ?? '—'}, nutrition goal body recomposition (lose fat and build muscle, high protein), experience ${profile?.experience ?? '—'}, equipment ${((profile && profile.equipment) || []).join(', ') || 'full gym'}, limitations: ${profile?.limitations || 'none reported'}.
 SETTINGS: ${profile ? `split ${profile.split || 'Auto'}, trains ${profile.daysPerWeek ?? '—'}x/week for about ${profile.sessionMinutes ?? '—'} min, variety ${profile.variety || 'Consistent'}, sets per exercise ${(profile.setsOptions && profile.setsOptions.length) ? profile.setsOptions.join('/') : "coach's choice"}, rep ranges ${(profile.repRanges && profile.repRanges.length) ? profile.repRanges.join(', ') : "coach's choice"}, rep style ${profile.repStyle || 'Standard'}, deload ${profile.deload || 'None'}, focused muscles: ${(profile.focusedMuscles || []).join(', ') || 'none'}, excluded muscles: ${(profile.excludedMuscles || []).join(', ') || 'none'}, warmup ${profile.warmup ? 'on' : 'off'}, stretching ${profile.stretching ? 'on' : 'off'}, supersets ${profile.supersets ? 'on' : 'off'}, dropsets ${profile.dropsets ? 'on' : 'off'}, warmup sets ${profile.warmupSets ? 'on' : 'off'}, units ${profile.units || 'lb'}, progression pace ${profile.progressionPace || 'Standard'}, cardio finisher ${profile.cardioFinisher ? `${profile.cardioFinisher} ${profile.cardioMinutes || 20} min` : 'off'}, abs finisher ${profile.absFinisher ? 'on — 3 core movements end every workout' : 'off'}, blocked exercises: ${(profile.blockedExercises || []).join(', ') || 'none'}` : 'none saved yet'}.
 PROGRAM: ${program ? `${program.name} — ${program.weeklySplit}. Why it's built this way: ${program.rationale}` : 'none yet'}
 NEXT WORKOUT: ${targetDesc}
 RECENT COMPLETED WORKOUTS: ${recentDoneText || 'none yet'}
 ${historyDigestText ? `FULL PER-EXERCISE HISTORY — every exercise the athlete has ever logged (sessions · last performance · best ever). Use it when they ask what they did on a lift, what their best is, or what weight to use:\n${historyDigestText}` : ''}
+${nutritionText ? `NUTRITION — today's calories and protein, the meal prep plan, and what they already ate. Use this whenever they ask about food, protein, hunger, meal prep, or how training and eating fit together:\n${nutritionText}` : 'NUTRITION: no food log yet today.'}
 CONVERSATION SO FAR
 ${convoText}
 
@@ -1067,6 +1069,7 @@ RULES
   In reply for a program edit: confirm briefly what you asked the app to do, in their words — the app itself appends the exact factual result (how many exercises/days/workouts changed) under your message, so never invent counts or claim a change the edit does not cover.
 - If they report soreness, pain, or an injury, OR missing equipment, OR ask to swap/replace something in the next workout only: set actionType "adjust_today" (or "substitute" for a straight exercise swap), edit null, and return the FULL updated exercise list for the next workout in updatedExercises — same session length, sensible replacements that respect their equipment and limitations, loads adjusted down where soreness/injury calls for it. In reply, say plainly what you changed and why, and note the change only takes effect when they tap Apply.
 - Never diagnose an injury. If pain sounds serious (sharp, joint, radiating, numbness), tell them to stop and see a professional, and still offer the gentler adjusted session.
+- FOOD — if they ask what to eat, whether they hit protein, or how meals fit around training, answer from TODAY's log, remaining protein, and the meal plan. Suggest a meal or grab-and-go option from the plan when it fits. Do not invent foods that are not in the plan unless they asked for a swap idea. Keep it practical for a phone user who meal-preps.
 - For updatedExercises entries use fields: name, muscle, sets (number), reps (string), targetWeight (string), restSeconds (number), notes (short cue).`;
   const result = await completeJson(prompt, COACH_SHAPE);
   /* The blocklist outranks the model here too: a suggestion carrying
@@ -1155,6 +1158,31 @@ Rules: small steps only (2.5-10 lb). Beating the target reps can earn a small in
   }
 }
 
+const MEAL_PLAN_SHAPE = `{ "mains": [{ "id": string, "name": string, "servings": number, "calories": number, "protein": number, "carbs": number, "fat": number, "notes": string, "ingredients": [{ "name": string, "qty": string, "section": "Protein"|"Produce"|"Pantry"|"Dairy & Grab-and-Go" }] }], "grabAndGo": [{ "id": string, "name": string, "servings": number, "calories": number, "protein": number, "carbs": number, "fat": number, "notes": string, "ingredients": [{ "name": string, "qty": string, "section": string }] }] }`;
+
+async function generateMealPlan(input) {
+  const nutrition = require('./nutrition');
+  const weekStart = input && input.weekStart;
+  const fallback = { source: 'fallback', plan: nutrition.defaultMealPlan(weekStart) };
+  if (!provider()) return fallback;
+  const t = (input && input.targets) || nutrition.DEFAULT_TARGETS;
+  const prompt = `You are a practical meal-prep coach. Build one easy week of food for body recomposition: lose fat and build muscle, high protein.
+
+Daily targets: about ${t.calories} calories, ${t.protein}g protein, ${t.carbs}g carbs, ${t.fat}g fat.
+Style: 2 or 3 simple batch-prep mains the person can cook once, plus 4 or 5 grab-and-go high-protein options. Everyday grocery-store food. Short names. No fancy techniques.
+
+Each main is one serving's calories and macros, plus how many servings to cook. Each grab-and-go item is one serving. Ingredients must use store sections exactly: Protein, Produce, Pantry, Dairy & Grab-and-Go.
+Give each meal a short id in kebab-case.`;
+  try {
+    const raw = await completeJson(prompt, MEAL_PLAN_SHAPE, AI_CALL_TIMEOUT_MS);
+    const plan = nutrition.sanitizeMealPlan(raw, weekStart, 'ai');
+    if (!plan || plan.source !== 'ai' || plan.mains.length < 2) return fallback;
+    return { source: 'ai', plan };
+  } catch {
+    return fallback;
+  }
+}
+
 async function substitutions(input) {
   if (!provider()) return { source: 'fallback', alternatives: librarySubstitutions(input) };
   const prompt = `An athlete needs substitutes for "${input.exerciseName}"${input.muscle ? ` (targets: ${input.muscle})` : ''}. Reason: ${input.reason}.
@@ -1166,4 +1194,4 @@ Give exactly 3 alternatives that hit the same muscles, only use their equipment,
   return { source: 'ai', alternatives };
 }
 
-module.exports = { aiStatus, generateProgram, adaptNextSession, coachReply, substitutions, suggestNextSetWeight, nextSetFallbackWeight, LIBRARY, EXTRA_LIBRARY, progressedTargetFor, splitDayPlan, sanitizeCoachEdit, warmupSetsFor, paceStepFor, effectiveEquipment, equipmentLine, blockedNames, isBlocked, enforceSettingsOnDays, absFinisherEntries, ABS_POOL };
+module.exports = { aiStatus, generateProgram, adaptNextSession, coachReply, substitutions, suggestNextSetWeight, nextSetFallbackWeight, generateMealPlan, LIBRARY, EXTRA_LIBRARY, progressedTargetFor, splitDayPlan, sanitizeCoachEdit, warmupSetsFor, paceStepFor, effectiveEquipment, equipmentLine, blockedNames, isBlocked, enforceSettingsOnDays, absFinisherEntries, ABS_POOL };

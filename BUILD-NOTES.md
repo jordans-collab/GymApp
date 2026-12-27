@@ -646,3 +646,16 @@ where both already ran); (E) foreign-holding claim owner
 skipped, untouched, unflagged. Regressions: smoke 191/191,
 fix-verify 33/33, round2 48/48, round3 71/71, claim-reset
 23/23, merge-v2 37/37, data-summary 23/23.
+
+## 2026-12-27 — Meal prep and fitness coach
+
+The workout app now also tracks food for body recomposition: a daily
+macro log (protein first), a weekly plan of 2–3 batch mains plus
+grab-and-go high-protein options, and a grocery list built from that
+plan. Data stays per account in `DATA_DIR/stores.json`. "Today" uses
+the same phone timezone as workouts. The coach, when a model key is
+set, sees today's calories/protein, the meal plan, and workouts.
+Without a key, the built-in meal plan still works. No new env vars.
+
+Phone nav is Today / Eat / Prep / Coach / More. Program, History,
+and Sign out live under More so the bar fits a 390-wide screen.

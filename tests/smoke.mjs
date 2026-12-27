@@ -679,11 +679,14 @@ console.log('— settings (Gravl-style training settings, all wired) —');
     const clientJs = await clientRes.text();
     check('settings: client ships Workout Settings under Program', clientJs.includes('workoutSettingsSection') && clientJs.includes('/api/profile') && clientJs.includes("'Workout Settings'") && clientJs.includes('frag.append(workoutSettingsSection(data))'));
     check('settings: no standalone Settings tab remains', !clientJs.includes('settingsTab') && !clientJs.includes("['settings', 'Settings']") && !clientJs.includes('Edit my answers'));
-    // Bottom nav is the original five: four tabs + Sign out, no Settings.
+    // Bottom nav: five phone tabs. Program, History, and Sign out live under More.
     const navAt = clientJs.indexOf("class: 'nav'");
-    check('nav: original five items, sign out back in the bar',
-      navAt > -1 && clientJs.slice(navAt, navAt + 900).includes('Sign out')
-      && clientJs.includes("['today', 'Today'], ['program', 'Program'], ['coach', 'Coach'], ['history', 'History']")
+    check('nav: five phone tabs, Program and History under More',
+      navAt > -1
+      && clientJs.includes("['today', 'Today'], ['eat', 'Eat'], ['prep', 'Prep'], ['coach', 'Coach'], ['more', 'More']")
+      && clientJs.includes("h('span', { class: 't' }, 'Program')")
+      && clientJs.includes("h('span', { class: 't' }, 'History')")
+      && clientJs.includes("h('span', { class: 't' }, 'Sign out')")
       && !clientJs.slice(navAt, navAt + 900).includes('Settings'));
     // The shell is never cacheable — a deploy must show on the next open.
     const loginRes = await fetch(`${base}/login`);
