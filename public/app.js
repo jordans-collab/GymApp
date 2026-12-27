@@ -3,7 +3,8 @@
  * Workout — client. A faithful port of the Space's client/src/App.tsx
  * to vanilla JS: same screens, same words, same flows.
  *   Onboarding -> Today (session + set logging + rest timer + swaps)
- *   Program -> Coach -> History. Data comes from GET /api/bootstrap;
+ *   Eat (macros) -> Prep (meal plan + grocery) -> Coach -> More
+ *   (Program, History). Data comes from GET /api/bootstrap;
  *   every action is a POST to the matching /api route (see server.js).
  */
 
@@ -66,6 +67,14 @@ const api = {
   logout: () => api.call('/api/auth/logout', { method: 'POST', body: {} }),
   changePassword: (current_password, new_password) => api.call('/api/auth/change-password', { method: 'POST', body: { current_password, new_password } }),
   deleteAccount: (password) => api.call('/api/auth/delete-account', { method: 'POST', body: { password } }),
+  saveTargets: (a) => api.call('/api/nutrition/targets', { method: 'POST', body: a }),
+  logFood: (a) => api.call('/api/nutrition/log', { method: 'POST', body: a }),
+  unlogFood: (a) => api.call('/api/nutrition/unlog', { method: 'POST', body: a }),
+  editMeal: (a) => api.call('/api/nutrition/plan/meal', { method: 'POST', body: a }),
+  refreshMealPlan: () => api.call('/api/nutrition/plan/refresh', { method: 'POST', body: {}, timeoutMs: 100000 }),
+  checkGrocery: (id, checked) => api.call('/api/nutrition/grocery/check', { method: 'POST', body: { id, checked } }),
+  addGrocery: (a) => api.call('/api/nutrition/grocery/add', { method: 'POST', body: a }),
+  resetGrocery: () => api.call('/api/nutrition/grocery/reset', { method: 'POST', body: {} }),
 };
 
 /* ---------- tiny DOM helpers ---------- */
@@ -323,6 +332,12 @@ const state = {
   adminData: null,      // /api/admin/console — owner only
   adminBusy: false,
   adminError: '',
+  morePage: null,       // More tab: null | program | history | admin
+  prepView: 'plan',     // Prep tab: plan | list
+  mealEdit: null,       // { mealId } sheet
+  targetsEdit: false,
+  quickAddOpen: false,
+  foodFlash: '',
 };
 
 async function refresh() {
@@ -1295,7 +1310,7 @@ function sessionView(workout, onFinished) {
 }
 
 /* ================= Coach ================= */
-const QUICK = ['Why is this exercise in my program?', 'My shoulder is sore today — adjust my next workout', 'No barbell available today', 'Swap my hardest lift for something easier on my back'];
+const QUICK = ['How am I doing on protein today?', 'What should I eat after my workout?', 'Why is this exercise in my program?', 'My shoulder is sore today — adjust my next workout'];
 
 function coachView(messages) {
   const wrap = h('div', { class: 'coach-wrap', style: 'display:flex;flex-direction:column' });
@@ -1307,7 +1322,7 @@ function coachView(messages) {
     list.replaceChildren();
     if (messages.length === 0) {
       list.append(h('p', { class: 'card dim', style: 'font-size:14px' },
-        "Your coach knows your program, your equipment, and what you've logged. Ask why something is programmed, report soreness, or ask for a swap."));
+        "Your coach knows your training, today's protein, and this week's meal plan. Ask about a lift, a meal, or how the two fit together."));
     }
     for (const m of messages) {
       let targetTitle = '';
@@ -1363,7 +1378,7 @@ function coachView(messages) {
     oninput: (e) => { draft = e.target.value; },
   });
   const bar = h('div', { class: 'coach-bar' },
-    h('div', { class: 'chip-row-nowrap' }, QUICK.map(q => h('button', {
+    h('div', { class: 'chip-row' }, QUICK.map(q => h('button', {
       type: 'button', class: 'quick-chip', disabled: sending, onclick: () => send(q),
     }, q))),
     h('form', {
@@ -1966,7 +1981,7 @@ function programTab(data) {
           } else { state.confirmReset = true; render(); }
         },
       }, state.confirmReset ? 'Tap again to delete everything' : 'Start over')),
-    state.confirmReset ? h('p', { class: 'err-text', style: 'margin-top:8px' }, 'This deletes your program, workout history, and coach chat for good.') : null);
+    state.confirmReset ? h('p', { class: 'err-text', style: 'margin-top:8px' }, 'This deletes your program, workout history, meals, grocery list, and coach chat for good.') : null);
   frag.append(rebuild);
   frag.append(workoutSettingsSection(data));
   return frag;
@@ -2199,6 +2214,442 @@ function adminTab(data) {
   return frag;
 }
 
+/* ================= Eat / Prep / More ================= */
+function macroBar(label, value, target, unitLabel, emphasis) {
+  const pct = target > 0 ? Math.min(100, Math.round((value / target) * 100)) : 0;
+  return h('div', { class: emphasis ? 'macro-row macro-protein' : 'macro-row' },
+    h('div', { class: 'row-between' },
+      h('span', { class: 'macro-label' }, label),
+      h('span', { class: 'tnum macro-nums' }, `${Math.round(value)} / ${Math.round(target)} ${unitLabel}`)),
+    h('div', { class: 'macro-track', 'aria-hidden': 'true' },
+      h('div', { class: 'macro-fill', style: `width:${pct}%` })));
+}
+
+function eatTab(data) {
+  const n = data.nutrition || {};
+  const t = n.targets || { calories: 2200, protein: 180, carbs: 200, fat: 70 };
+  const tot = n.totals || { calories: 0, protein: 0, carbs: 0, fat: 0 };
+  const leftP = Math.max(0, Math.round(t.protein - tot.protein));
+  const frag = h('div', {});
+  frag.append(
+    h('p', { class: 'kicker' }, 'Body recomp'),
+    h('h1', { class: 'h1' }, 'Eat'),
+    h('p', { class: 'dim', style: 'margin-top:8px' }, leftP > 0
+      ? `${leftP}g protein left today. Hit protein first, then fill the rest.`
+      : 'Protein target hit for today. Nice work.'));
+
+  frag.append(h('section', { class: 'card', style: 'margin-top:16px' },
+    macroBar('Protein', tot.protein, t.protein, 'g', true),
+    macroBar('Calories', tot.calories, t.calories, 'cal', false),
+    macroBar('Carbs', tot.carbs, t.carbs, 'g', false),
+    macroBar('Fat', tot.fat, t.fat, 'g', false),
+    h('p', { class: 'dim', style: 'margin:10px 0 0;font-size:13px' },
+      t.source === 'weight' && t.bodyWeightLb
+        ? `Targets from your logged weight (${dispW(t.bodyWeightLb)} ${unit()}).`
+        : t.source === 'manual'
+          ? 'You set these targets.'
+          : 'Starter targets for fat loss + muscle. Edit anytime.'),
+    h('button', {
+      type: 'button', class: 'btn-ghost', style: 'margin-top:4px',
+      onclick: () => { state.targetsEdit = !state.targetsEdit; render(); },
+    }, state.targetsEdit ? 'Close target editor' : 'Edit targets')));
+
+  if (state.targetsEdit) {
+    const fields = { calories: t.calories, protein: t.protein, carbs: t.carbs, fat: t.fat };
+    const err = h('p', {});
+    const num = (key, label) => h('label', { class: 'target-field' },
+      h('span', {}, label),
+      h('input', {
+        class: 'input', type: 'number', inputmode: 'numeric', value: String(fields[key]),
+        'aria-label': label,
+        oninput: (e) => { fields[key] = e.target.value; },
+      }));
+    frag.append(h('section', { class: 'card', style: 'margin-top:8px' },
+      h('div', { class: 'target-grid' },
+        num('protein', 'Protein (g)'),
+        num('calories', 'Calories'),
+        num('carbs', 'Carbs (g)'),
+        num('fat', 'Fat (g)')),
+      h('button', {
+        type: 'button', class: 'btn-mid', style: 'margin-top:12px',
+        onclick: async (e) => {
+          e.currentTarget.disabled = true;
+          try {
+            await api.saveTargets({
+              calories: Number(fields.calories), protein: Number(fields.protein),
+              carbs: Number(fields.carbs), fat: Number(fields.fat),
+            });
+            state.targetsEdit = false;
+            await refresh();
+          } catch (ex) {
+            e.currentTarget.disabled = false;
+            err.replaceChildren(h('span', { class: 'err-text', role: 'alert' }, ex.message));
+          }
+        },
+      }, 'Save targets'),
+      err));
+  }
+
+  if (state.foodFlash) {
+    frag.append(h('div', { class: 'flash', role: 'status', style: 'margin-top:12px' },
+      h('p', { style: 'margin:0;font-weight:600' }, state.foodFlash)));
+  }
+
+  const todayMeals = n.todayMeals || [];
+  if (todayMeals.length) {
+    const list = h('div', { class: 'stack' });
+    for (const row of todayMeals) {
+      const meal = row.meal;
+      list.append(h('div', { class: 'card-sm meal-row' },
+        h('div', { class: 'meal-copy' },
+          h('p', { class: 'dim', style: 'margin:0;font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.06em' }, row.slot),
+          h('p', { style: 'margin:2px 0 0;font-weight:600' }, meal.name),
+          h('p', { class: 'dim', style: 'margin:2px 0 0;font-size:13px' }, `${meal.calories} cal · ${meal.protein}g protein`)),
+        h('button', {
+          type: 'button', class: row.logged ? 'btn-swap' : 'btn-mid meal-log-btn',
+          onclick: async (e) => {
+            e.currentTarget.disabled = true;
+            try {
+              if (row.logged) await api.unlogFood({ mealId: meal.id });
+              else await api.logFood({ mealId: meal.id });
+              state.foodFlash = row.logged ? `Removed ${meal.name} from today.` : `Logged ${meal.name}.`;
+              await refresh();
+            } catch (ex) {
+              e.currentTarget.disabled = false;
+              state.foodFlash = ex.message;
+              render();
+            }
+          },
+        }, row.logged ? 'Logged' : 'Log')));
+    }
+    frag.append(h('section', { class: 'section' },
+      h('h2', { class: 'h-sec' }, "Today's meals"),
+      h('p', { class: 'dim', style: 'font-size:14px;margin-top:4px' }, 'One tap logs the meal to today.'),
+      list));
+  }
+
+  const logs = n.logs || [];
+  frag.append(h('section', { class: 'section' },
+    h('h2', { class: 'h-sec' }, 'Logged today'),
+    logs.length
+      ? h('div', { class: 'stack' }, logs.map(x => h('div', { class: 'card-sm meal-row' },
+        h('div', { class: 'meal-copy' },
+          h('p', { style: 'margin:0;font-weight:600' }, x.name),
+          h('p', { class: 'dim', style: 'margin:2px 0 0;font-size:13px' }, `${x.calories} cal · ${x.protein}g protein`)),
+        h('button', {
+          type: 'button', class: 'btn-swap',
+          onclick: async () => { await api.unlogFood({ id: x.id }); await refresh(); },
+        }, 'Remove'))))
+      : h('p', { class: 'dim', style: 'margin-top:8px' }, 'Nothing logged yet. Tap a meal above or add a snack.')));
+
+  const q = { name: '', calories: '', protein: '', carbs: '', fat: '' };
+  const qErr = h('p', {});
+  frag.append(h('section', { class: 'section' },
+    h('button', {
+      type: 'button', class: 'btn-mid',
+      onclick: () => { state.quickAddOpen = !state.quickAddOpen; render(); },
+    }, state.quickAddOpen ? 'Close quick add' : 'Quick add food'),
+    state.quickAddOpen ? h('div', { class: 'card', style: 'margin-top:8px' },
+      h('label', { class: 'sr-only', for: 'qa-name' }, 'Food name'),
+      h('input', { id: 'qa-name', class: 'input', placeholder: 'Name, like chicken wrap', oninput: (e) => { q.name = e.target.value; } }),
+      h('div', { class: 'target-grid', style: 'margin-top:8px' },
+        h('input', { class: 'input', type: 'number', inputmode: 'numeric', placeholder: 'Calories', 'aria-label': 'Calories', oninput: (e) => { q.calories = e.target.value; } }),
+        h('input', { class: 'input', type: 'number', inputmode: 'numeric', placeholder: 'Protein g', 'aria-label': 'Protein grams', oninput: (e) => { q.protein = e.target.value; } }),
+        h('input', { class: 'input', type: 'number', inputmode: 'numeric', placeholder: 'Carbs g (optional)', 'aria-label': 'Carbs grams', oninput: (e) => { q.carbs = e.target.value; } }),
+        h('input', { class: 'input', type: 'number', inputmode: 'numeric', placeholder: 'Fat g (optional)', 'aria-label': 'Fat grams', oninput: (e) => { q.fat = e.target.value; } })),
+      h('button', {
+        type: 'button', class: 'btn-mid', style: 'margin-top:12px',
+        onclick: async (e) => {
+          e.currentTarget.disabled = true;
+          try {
+            await api.logFood({
+              name: q.name, calories: Number(q.calories), protein: Number(q.protein),
+              carbs: q.carbs === '' ? 0 : Number(q.carbs), fat: q.fat === '' ? 0 : Number(q.fat),
+            });
+            state.quickAddOpen = false;
+            state.foodFlash = 'Logged.';
+            await refresh();
+          } catch (ex) {
+            e.currentTarget.disabled = false;
+            qErr.replaceChildren(h('span', { class: 'err-text', role: 'alert' }, ex.message));
+          }
+        },
+      }, 'Add to today'),
+      qErr) : null));
+  return frag;
+}
+
+function mealCard(meal, data) {
+  return h('section', { class: 'card' },
+    h('p', { class: 'dim', style: 'margin:0;font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.06em' },
+      meal.kind === 'grab' ? 'Grab and go' : `Batch prep · ${meal.servings} servings`),
+    h('h3', { class: 'h-ex', style: 'margin-top:4px' }, meal.name),
+    h('p', { style: 'margin:6px 0 0;font-weight:600' }, `${meal.protein}g protein · ${meal.calories} cal`),
+    h('p', { class: 'dim', style: 'margin:4px 0 0;font-size:14px' }, `${meal.carbs}g carbs · ${meal.fat}g fat`),
+    meal.notes ? h('p', { class: 'dim', style: 'margin:6px 0 0;font-size:14px' }, meal.notes) : null,
+    h('div', { class: 'row', style: 'margin-top:12px' },
+      h('button', {
+        type: 'button', class: 'btn-mid meal-log-btn',
+        onclick: async (e) => {
+          e.currentTarget.disabled = true;
+          try {
+            await api.logFood({ mealId: meal.id });
+            state.foodFlash = `Logged ${meal.name}.`;
+            state.tab = 'eat';
+            await refresh();
+          } catch (ex) {
+            e.currentTarget.disabled = false;
+            state.foodFlash = ex.message;
+            render();
+          }
+        },
+      }, 'Log this meal'),
+      h('button', {
+        type: 'button', class: 'btn-soft',
+        onclick: () => { state.mealEdit = { mealId: meal.id }; render(); },
+      }, 'Swap / edit')));
+}
+
+function prepTab(data) {
+  const n = data.nutrition || {};
+  const plan = n.mealPlan;
+  const frag = h('div', {});
+  frag.append(
+    h('p', { class: 'kicker' }, 'This week'),
+    h('h1', { class: 'h1' }, 'Prep'),
+    h('div', { class: 'chip-row', style: 'margin-top:12px' },
+      h('button', {
+        type: 'button', class: state.prepView === 'plan' ? 'chip chip-on' : 'chip',
+        onclick: () => { state.prepView = 'plan'; render(); },
+      }, 'Meals'),
+      h('button', {
+        type: 'button', class: state.prepView === 'list' ? 'chip chip-on' : 'chip',
+        onclick: () => { state.prepView = 'list'; render(); },
+      }, 'Grocery list')));
+
+  if (state.foodFlash) {
+    frag.append(h('div', { class: 'flash', role: 'status', style: 'margin-top:12px' },
+      h('p', { style: 'margin:0;font-weight:600' }, state.foodFlash)));
+  }
+
+  if (state.prepView === 'list') {
+    frag.append(grocerySection(n));
+    return frag;
+  }
+
+  frag.append(h('p', { class: 'dim', style: 'margin-top:12px' },
+    'Cook 2–3 simple mains, then keep high-protein grab-and-go food ready.'));
+  if (plan && plan.source === 'fallback') {
+    frag.append(h('p', { class: 'dim', style: 'font-size:14px' },
+      data.ai && data.ai.live
+        ? 'This is the built-in week. Refresh if you want a new mix.'
+        : 'Built-in meal plan — it works with or without the AI coach connected.'));
+  }
+
+  if (plan) {
+    frag.append(h('h2', { class: 'h-sec', style: 'margin-top:20px' }, 'Batch mains'));
+    const mains = h('div', { class: 'stack3' });
+    for (const m of plan.mains || []) mains.append(mealCard(m, data));
+    frag.append(mains);
+    frag.append(h('h2', { class: 'h-sec', style: 'margin-top:24px' }, 'Grab and go'));
+    const grabs = h('div', { class: 'stack3' });
+    for (const m of plan.grabAndGo || []) grabs.append(mealCard(m, data));
+    frag.append(grabs);
+  }
+
+  const refreshErr = h('p', {});
+  frag.append(h('button', {
+    type: 'button', class: 'btn-soft', style: 'width:100%;margin-top:20px;min-height:48px',
+    onclick: async (e) => {
+      e.currentTarget.disabled = true;
+      e.currentTarget.textContent = 'Refreshing…';
+      try {
+        const d = await api.refreshMealPlan();
+        state.foodFlash = d.source === 'ai' ? 'New meal plan is ready.' : 'Reset to the built-in meal plan.';
+        await refresh();
+      } catch (ex) {
+        e.currentTarget.disabled = false;
+        e.currentTarget.textContent = 'Refresh meal plan';
+        refreshErr.replaceChildren(h('span', { class: 'err-text', role: 'alert' }, ex.message));
+      }
+    },
+  }, 'Refresh meal plan'), refreshErr);
+  return frag;
+}
+
+function grocerySection(n) {
+  const grocery = n.grocery || { items: [] };
+  const sections = ['Protein', 'Produce', 'Pantry', 'Dairy & Grab-and-Go'];
+  const frag = h('div', {});
+  frag.append(h('p', { class: 'dim', style: 'margin-top:12px' }, 'Built from this week\'s meals. Tap an item when it is in the cart.'));
+  for (const section of sections) {
+    const items = (grocery.items || []).filter(x => x.section === section);
+    if (!items.length) continue;
+    frag.append(h('h2', { class: 'h-sec', style: 'margin-top:20px' }, section));
+    const list = h('div', { class: 'stack' });
+    for (const item of items) {
+      list.append(h('button', {
+        type: 'button',
+        class: item.checked ? 'groc-item groc-on' : 'groc-item',
+        'aria-pressed': item.checked ? 'true' : 'false',
+        onclick: async () => { await api.checkGrocery(item.id, !item.checked); await refresh(); },
+      },
+        h('span', { class: 'groc-check' }, item.checked ? '✓' : ''),
+        h('span', { class: 'groc-name' }, item.name),
+        h('span', { class: 'groc-qty' }, item.qty || '')));
+    }
+    frag.append(list);
+  }
+  const add = { name: '', section: 'Pantry' };
+  const err = h('p', {});
+  frag.append(h('section', { class: 'card', style: 'margin-top:20px' },
+    h('h3', { class: 'h-sec' }, 'Add an item'),
+    h('input', { class: 'input', style: 'margin-top:8px', placeholder: 'Item name', 'aria-label': 'Grocery item name', oninput: (e) => { add.name = e.target.value; } }),
+    h('div', { class: 'chip-row' }, sections.map(s => h('button', {
+      type: 'button', class: add.section === s ? 'chip chip-on' : 'chip',
+      onclick: (e) => {
+        add.section = s;
+        const row = e.currentTarget.parentNode;
+        [...row.children].forEach(c => c.classList.remove('chip-on'));
+        e.currentTarget.classList.add('chip-on');
+      },
+    }, s))),
+    h('button', {
+      type: 'button', class: 'btn-mid', style: 'margin-top:12px',
+      onclick: async (e) => {
+        e.currentTarget.disabled = true;
+        try { await api.addGrocery({ name: add.name, section: add.section }); await refresh(); }
+        catch (ex) { e.currentTarget.disabled = false; err.replaceChildren(h('span', { class: 'err-text' }, ex.message)); }
+      },
+    }, 'Add to list'),
+    err));
+  let confirmReset = false;
+  const resetBtn = h('button', {
+    type: 'button', class: 'btn-ghost', style: 'margin-top:8px',
+    onclick: async (e) => {
+      if (!confirmReset) {
+        confirmReset = true;
+        e.currentTarget.textContent = 'Tap again to reset the list';
+        return;
+      }
+      await api.resetGrocery();
+      await refresh();
+    },
+  }, 'Reset for a new week');
+  frag.append(resetBtn);
+  return frag;
+}
+
+function mealEditSheet(data) {
+  const n = data.nutrition || {};
+  const plan = n.mealPlan || { mains: [], grabAndGo: [] };
+  const meal = [...(plan.mains || []), ...(plan.grabAndGo || [])].find(m => m.id === (state.mealEdit && state.mealEdit.mealId));
+  const close = () => { state.mealEdit = null; render(); };
+  if (!meal) {
+    return h('div', { class: 'overlay', onclick: close },
+      h('div', { class: 'sheet' }, h('p', {}, 'That meal is gone.'),
+        h('button', { type: 'button', class: 'btn-mid', style: 'margin-top:12px', onclick: close }, 'Close')));
+  }
+  const fields = { name: meal.name, calories: meal.calories, protein: meal.protein, carbs: meal.carbs, fat: meal.fat };
+  const err = h('p', {});
+  const swaps = (n.swapLibrary || []).filter(s => s.kind === meal.kind && s.id !== meal.id);
+  return h('div', { class: 'overlay', onclick: (e) => { if (e.target.classList.contains('overlay')) close(); } },
+    h('div', { class: 'sheet', role: 'dialog', 'aria-label': 'Edit meal' },
+      h('div', { class: 'row-between' },
+        h('h2', { class: 'h-sec' }, 'Swap or edit'),
+        h('button', { type: 'button', class: 'close', onclick: close }, 'Close')),
+      h('p', { class: 'dim', style: 'margin-top:8px' }, meal.name),
+      swaps.length ? h('div', { class: 'stack', style: 'margin-top:12px' },
+        swaps.map(s => h('button', {
+          type: 'button', class: 'upcoming-btn',
+          onclick: async () => {
+            await api.editMeal({ mealId: meal.id, swapId: s.id });
+            state.mealEdit = null;
+            await refresh();
+          },
+        },
+          h('span', {}, h('span', { class: 't' }, s.name), h('span', { class: 's' }, `${s.protein}g protein · ${s.calories} cal`)),
+          h('span', { class: 'arrow' }, 'Swap')))) : null,
+      h('h3', { class: 'h-sec', style: 'margin-top:20px' }, 'Edit this meal'),
+      h('input', { class: 'input', value: fields.name, 'aria-label': 'Meal name', oninput: (e) => { fields.name = e.target.value; } }),
+      h('div', { class: 'target-grid', style: 'margin-top:8px' },
+        h('input', { class: 'input', type: 'number', value: String(fields.protein), 'aria-label': 'Protein', oninput: (e) => { fields.protein = e.target.value; } }),
+        h('input', { class: 'input', type: 'number', value: String(fields.calories), 'aria-label': 'Calories', oninput: (e) => { fields.calories = e.target.value; } }),
+        h('input', { class: 'input', type: 'number', value: String(fields.carbs), 'aria-label': 'Carbs', oninput: (e) => { fields.carbs = e.target.value; } }),
+        h('input', { class: 'input', type: 'number', value: String(fields.fat), 'aria-label': 'Fat', oninput: (e) => { fields.fat = e.target.value; } })),
+      h('button', {
+        type: 'button', class: 'btn-mid', style: 'margin-top:12px',
+        onclick: async (e) => {
+          e.currentTarget.disabled = true;
+          try {
+            await api.editMeal({
+              mealId: meal.id, name: fields.name,
+              calories: Number(fields.calories), protein: Number(fields.protein),
+              carbs: Number(fields.carbs), fat: Number(fields.fat),
+            });
+            state.mealEdit = null;
+            await refresh();
+          } catch (ex) {
+            e.currentTarget.disabled = false;
+            err.replaceChildren(h('span', { class: 'err-text' }, ex.message));
+          }
+        },
+      }, 'Save meal'),
+      err));
+}
+
+function moreTab(data) {
+  if (state.morePage === 'program') {
+    const frag = h('div', {});
+    frag.append(h('button', {
+      type: 'button', class: 'btn-ghost', style: 'text-align:left;padding-left:0',
+      onclick: () => { state.morePage = null; render(); },
+    }, '← More'));
+    frag.append(programTab(data));
+    return frag;
+  }
+  if (state.morePage === 'history') {
+    const frag = h('div', {});
+    frag.append(h('button', {
+      type: 'button', class: 'btn-ghost', style: 'text-align:left;padding-left:0',
+      onclick: () => { state.morePage = null; render(); },
+    }, '← More'));
+    frag.append(historyTab(data));
+    return frag;
+  }
+  if (state.morePage === 'admin' && data.isOwner) {
+    const frag = h('div', {});
+    frag.append(h('button', {
+      type: 'button', class: 'btn-ghost', style: 'text-align:left;padding-left:0',
+      onclick: () => { state.morePage = null; render(); },
+    }, '← More'));
+    frag.append(adminTab(data));
+    return frag;
+  }
+  const frag = h('div', {});
+  frag.append(
+    h('p', { class: 'kicker' }, data.username || 'Account'),
+    h('h1', { class: 'h1' }, 'More'),
+    h('div', { class: 'stack3' },
+      h('button', {
+        type: 'button', class: 'upcoming-btn',
+        onclick: () => { state.morePage = 'program'; render(); window.scrollTo(0, 0); },
+      }, h('span', {}, h('span', { class: 't' }, 'Program'), h('span', { class: 's' }, 'Your training plan and settings')), h('span', { class: 'arrow' }, '›')),
+      h('button', {
+        type: 'button', class: 'upcoming-btn',
+        onclick: () => { state.morePage = 'history'; render(); window.scrollTo(0, 0); },
+      }, h('span', {}, h('span', { class: 't' }, 'History'), h('span', { class: 's' }, 'Past workouts and records')), h('span', { class: 'arrow' }, '›')),
+      data.isOwner ? h('button', {
+        type: 'button', class: 'upcoming-btn',
+        onclick: () => { state.morePage = 'admin'; render(); window.scrollTo(0, 0); },
+      }, h('span', {}, h('span', { class: 't' }, 'Admin'), h('span', { class: 's' }, 'Account readout')), h('span', { class: 'arrow' }, '›')) : null,
+      h('button', {
+        type: 'button', class: 'upcoming-btn',
+        onclick: async () => { try { await api.logout(); } catch { /* session gone either way */ } location.href = '/login'; },
+      }, h('span', {}, h('span', { class: 't' }, 'Sign out'), h('span', { class: 's' }, 'Leave this account')), h('span', { class: 'arrow' }, '›'))));
+  return frag;
+}
+
 /* ================= App shell ================= */
 function render() {
   const data = state.data;
@@ -2226,14 +2677,14 @@ function render() {
   /* Lazy one-time loads for the tabs that need a second endpoint.
    * Each fires once per refresh cycle; a failure parks an error
    * marker instead of refetching on every render. */
-  if (state.tab === 'history' && !state.dataSummary && !state.dataSummaryBusy) {
+  if ((state.tab === 'history' || (state.tab === 'more' && state.morePage === 'history')) && !state.dataSummary && !state.dataSummaryBusy) {
     state.dataSummaryBusy = true;
     api.dataSummary()
       .then(ds => { state.dataSummary = ds; })
       .catch(() => { state.dataSummary = { error: true }; })
       .finally(() => { state.dataSummaryBusy = false; render(); });
   }
-  if (state.tab === 'admin' && data.isOwner && !state.adminData && !state.adminBusy && !state.adminError) {
+  if ((state.tab === 'admin' || (state.tab === 'more' && state.morePage === 'admin')) && data.isOwner && !state.adminData && !state.adminBusy && !state.adminError) {
     state.adminBusy = true;
     api.adminConsole()
       .then(ad => { state.adminData = ad; })
@@ -2243,6 +2694,8 @@ function render() {
 
   const main = h('main', { class: 'wrap' });
   if (state.tab === 'today') main.append(todayTab(data));
+  else if (state.tab === 'eat') main.append(eatTab(data));
+  else if (state.tab === 'prep') main.append(prepTab(data));
   else if (state.tab === 'program') main.append(programTab(data));
   else if (state.tab === 'coach') {
     // Name the brain that is actually answering, straight from bootstrap —
@@ -2256,20 +2709,17 @@ function render() {
       coachView(data.coachMessages));
   } else if (state.tab === 'history') main.append(historyTab(data));
   else if (state.tab === 'admin' && data.isOwner) main.append(adminTab(data));
+  else if (state.tab === 'more') main.append(moreTab(data));
 
   const nav = h('nav', { class: 'nav', 'aria-label': 'Main' },
     h('div', { class: 'nav-inner' },
-      [['today', 'Today'], ['program', 'Program'], ['coach', 'Coach'], ['history', 'History'],
-        ...(data.isOwner ? [['admin', 'Admin']] : [])].map(([t, label]) =>
+      [['today', 'Today'], ['eat', 'Eat'], ['prep', 'Prep'], ['coach', 'Coach'], ['more', 'More']].map(([t, label]) =>
         h('button', {
           type: 'button', class: state.tab === t ? 'on' : '', 'aria-current': state.tab === t ? 'page' : null,
-          onclick: () => { state.tab = t; state.settingsFlash = ''; render(); window.scrollTo(0, 0); },
-        }, label)),
-      h('button', {
-        type: 'button', 'aria-label': 'Sign out',
-        onclick: async () => { try { await api.logout(); } catch { /* session gone either way */ } location.href = '/login'; },
-      }, 'Sign out')));
+          onclick: () => { state.tab = t; state.settingsFlash = ''; state.foodFlash = ''; if (t !== 'more') state.morePage = null; render(); window.scrollTo(0, 0); },
+        }, label))));
   $app.replaceChildren(main, nav);
+  if (state.mealEdit) $app.append(mealEditSheet(data));
 }
 
 (async function init() {

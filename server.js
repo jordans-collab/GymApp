@@ -24,6 +24,7 @@ const path = require('path');
 const crypto = require('crypto');
 const zlib = require('zlib');
 const ai = require('./ai');
+const nutrition = require('./nutrition');
 const { parseGravlCsv } = require('./gravl-csv');
 
 const app = express();
@@ -143,6 +144,11 @@ function loadStore(owner) {
   storeOwners.set(s, owner);
   seedGravlSettings(s);
   seedBeltDeadliftFix(s);
+  return s;
+}
+function loadNutritionStore(owner) {
+  const s = loadStore(owner);
+  nutrition.ensureNutrition(s, ymdInZone(new Date(), currentTimeZone()));
   return s;
 }
 function saveStore(s) {
@@ -698,6 +704,7 @@ function workoutOut(w) {
 }
 function bootstrap(store) {
   const prof = store.profile;
+  nutrition.ensureNutrition(store, ymdInZone(new Date(), currentTimeZone()));
   return {
     profile: prof ? effectiveProfile(prof) : null,
     program: programOut(activeProgram(store)),
@@ -709,6 +716,7 @@ function bootstrap(store) {
     prs: store.prs || [],
     exerciseHistory: store.exerciseHistory || {},
     ai: ai.aiStatus(),
+    nutrition: nutrition.nutritionOut(store, ymdInZone(new Date(), currentTimeZone())),
   };
 }
 
@@ -1200,6 +1208,7 @@ function unionIntoStore(survivor, other, label, mrep) {
     survivor.exerciseHistory[name] = { ...winner, maxWeight: Math.max(cur.maxWeight || 0, e.maxWeight || 0) };
     mrep.exerciseHistoryMerged++;
   }
+  nutrition.mergeNutrition(survivor, other);
   // Profile/settings: fill only the fields the survivor lacks.
   if (other.profile) {
     if (!survivor.profile) {
@@ -2106,7 +2115,7 @@ app.post('/api/workouts/:id/update', requireAuth, (req, res) => {
  * weight in the app; the client converts for kg athletes. A null
  * weight clears it. */
 app.post('/api/workouts/:id/bodyweight', requireAuth, (req, res) => {
-  const store = loadStore(req.userKey);
+  const store = loadNutritionStore(req.userKey);
   const w = findWorkout(store, req.params.id);
   if (!w) return res.status(404).json({ error: 'Workout not found.' });
   const raw = (req.body || {}).weight;
@@ -2120,6 +2129,7 @@ app.post('/api/workouts/:id/bodyweight', requireAuth, (req, res) => {
     return res.status(400).json({ error: 'Body weight must be a number between 30 and 1500 lb.' });
   }
   w.bodyWeight = Math.round(n * 10) / 10;
+  nutrition.ensureNutrition(store, ymdInZone(new Date(), currentTimeZone()));
   saveStore(store);
   res.json({ ok: true, bodyWeight: w.bodyWeight });
 });
@@ -2427,7 +2437,7 @@ app.post('/api/coach/send', requireAuth, asyncRoute(async (req, res) => {
   if (typeof content !== 'string' || content.length < 1 || content.length > 2000) {
     return res.status(400).json({ error: 'content must be 1-2000 characters' });
   }
-  const store = loadStore(req.userKey);
+  const store = loadNutritionStore(req.userKey);
   store.coachMessages.push({
     id: store.nextId.coachMessage++, role: 'user', content, suggestionJson: '', applied: 0,
     createdAt: new Date().toISOString(),
@@ -2450,6 +2460,7 @@ app.post('/api/coach/send', requireAuth, asyncRoute(async (req, res) => {
       profile: prof, program: prog, target, targetDesc,
       recentDoneText: recentDone.map(w => `${w.title} on ${(w.completedAt || '').slice(0, 10)} — ${perfSummary(w)}`).join('\n\n'),
       historyDigestText: exerciseDigestText(store),
+      nutritionText: nutrition.coachNutritionText(store, ymdInZone(new Date(), currentTimeZone())),
       convoText: convo,
     });
   } catch (e) {
@@ -2682,6 +2693,127 @@ app.post('/api/reset', requireAuth, (req, res) => {
   storeOwners.set(store, req.userKey);
   saveStore(store);
   res.json({ ok: true });
+});
+
+/* ---------- meal prep, macros, grocery (per-user, DATA_DIR) ---------- */
+function todayYmd() {
+  return ymdInZone(new Date(), currentTimeZone());
+}
+function nutritionPayload(store) {
+  return nutrition.nutritionOut(store, todayYmd());
+}
+
+app.get('/api/nutrition', requireAuth, (req, res) => {
+  const store = loadNutritionStore(req.userKey);
+  res.json(nutritionPayload(store));
+});
+
+app.post('/api/nutrition/targets', requireAuth, (req, res) => {
+  const store = loadNutritionStore(req.userKey);
+  const b = req.body || {};
+  const next = nutrition.sanitizeTargets({ ...b, source: 'manual' }, store.nutrition.targets);
+  store.nutrition.targets = { ...next, source: 'manual' };
+  saveStore(store);
+  res.json({ ok: true, nutrition: nutritionPayload(store) });
+});
+
+app.post('/api/nutrition/log', requireAuth, (req, res) => {
+  const store = loadNutritionStore(req.userKey);
+  const today = todayYmd();
+  const b = req.body || {};
+  let entry;
+  if (b.mealId) {
+    const meal = nutrition.mealById(store.nutrition.mealPlan, String(b.mealId));
+    if (!meal) return res.status(404).json({ error: 'That meal is not on this week\'s plan.' });
+    const already = nutrition.dayLogs(store.nutrition, today).find(x => x.mealId === meal.id);
+    if (already) return res.json({ ok: true, nutrition: nutritionPayload(store) });
+    entry = nutrition.sanitizeLogEntry({
+      name: meal.name, calories: meal.calories, protein: meal.protein,
+      carbs: meal.carbs, fat: meal.fat, source: 'plan', mealId: meal.id,
+    }, store.nutrition.nextId.log++);
+  } else {
+    entry = nutrition.sanitizeLogEntry(b, store.nutrition.nextId.log++);
+  }
+  if (!entry) return res.status(400).json({ error: 'Give the food a name, calories, and protein.' });
+  if (!Array.isArray(store.nutrition.logs[today])) store.nutrition.logs[today] = [];
+  store.nutrition.logs[today].push(entry);
+  saveStore(store);
+  res.json({ ok: true, nutrition: nutritionPayload(store) });
+});
+
+app.post('/api/nutrition/unlog', requireAuth, (req, res) => {
+  const store = loadNutritionStore(req.userKey);
+  const today = todayYmd();
+  const id = Number((req.body || {}).id);
+  const mealId = typeof (req.body || {}).mealId === 'string' ? req.body.mealId : '';
+  const list = Array.isArray(store.nutrition.logs[today]) ? store.nutrition.logs[today] : [];
+  store.nutrition.logs[today] = list.filter(x => {
+    if (Number.isInteger(id) && id > 0) return x.id !== id;
+    if (mealId) return x.mealId !== mealId;
+    return true;
+  });
+  saveStore(store);
+  res.json({ ok: true, nutrition: nutritionPayload(store) });
+});
+
+app.post('/api/nutrition/plan/meal', requireAuth, (req, res) => {
+  const store = loadNutritionStore(req.userKey);
+  const b = req.body || {};
+  const mealId = typeof b.mealId === 'string' ? b.mealId : '';
+  const next = nutrition.applyMealEdit(store.nutrition.mealPlan, mealId, b);
+  if (!next) return res.status(404).json({ error: 'That meal is not on this week\'s plan.' });
+  store.nutrition.mealPlan = next;
+  store.nutrition.grocery = nutrition.groceryFromPlan(next, store.nutrition.grocery);
+  saveStore(store);
+  res.json({ ok: true, nutrition: nutritionPayload(store) });
+});
+
+app.post('/api/nutrition/plan/refresh', requireAuth, asyncRoute(async (req, res) => {
+  const store = loadNutritionStore(req.userKey);
+  const weekStart = nutrition.mondayOf(todayYmd());
+  const gen = await ai.generateMealPlan({ weekStart, targets: store.nutrition.targets });
+  store.nutrition.mealPlan = gen.plan;
+  store.nutrition.grocery = nutrition.groceryFromPlan(gen.plan, null);
+  saveStore(store);
+  res.json({ ok: true, source: gen.source, nutrition: nutritionPayload(store) });
+}));
+
+app.post('/api/nutrition/grocery/check', requireAuth, (req, res) => {
+  const store = loadNutritionStore(req.userKey);
+  const id = String((req.body || {}).id || '');
+  const item = (store.nutrition.grocery.items || []).find(x => x.id === id);
+  if (!item) return res.status(404).json({ error: 'That grocery item is not on the list.' });
+  item.checked = !!(req.body || {}).checked;
+  store.nutrition.grocery.updatedAt = new Date().toISOString();
+  saveStore(store);
+  res.json({ ok: true, nutrition: nutritionPayload(store) });
+});
+
+app.post('/api/nutrition/grocery/add', requireAuth, (req, res) => {
+  const store = loadNutritionStore(req.userKey);
+  const name = nutrition.cleanName((req.body || {}).name, 60);
+  if (!name) return res.status(400).json({ error: 'Give the item a name.' });
+  const items = store.nutrition.grocery.items || [];
+  if (items.length >= 120) return res.status(400).json({ error: 'The grocery list is full.' });
+  items.push({
+    id: `g-c-${Date.now()}`,
+    name,
+    qty: nutrition.cleanName((req.body || {}).qty, 40),
+    section: nutrition.cleanSection((req.body || {}).section),
+    checked: false,
+    custom: true,
+  });
+  store.nutrition.grocery.items = items;
+  store.nutrition.grocery.updatedAt = new Date().toISOString();
+  saveStore(store);
+  res.json({ ok: true, nutrition: nutritionPayload(store) });
+});
+
+app.post('/api/nutrition/grocery/reset', requireAuth, (req, res) => {
+  const store = loadNutritionStore(req.userKey);
+  store.nutrition.grocery = nutrition.groceryFromPlan(store.nutrition.mealPlan, null);
+  saveStore(store);
+  res.json({ ok: true, nutrition: nutritionPayload(store) });
 });
 
 /* ---------- Gravl import ------------------------------------------------

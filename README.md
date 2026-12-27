@@ -1,9 +1,9 @@
 # Workout — standalone web app
 
-Jordan's workout app: the Gravl replacement, ported out of the Muse
-Space (`~/workspace/ts-spaces/workout-app`) into a small standalone
-Express app that can live at its own URL and be added to an iPhone
-home screen. Modeled on the investing-game app
+Jordan's meal prep and fitness coach: the Gravl workout replacement
+plus a daily macro tracker, weekly batch-prep plan, and grocery list,
+in a small standalone Express app that can live at its own URL and
+be added to an iPhone home screen. Modeled on the investing-game app
 (`~/workspace/business/investing-game-app/`): JSON files in a
 `DATA_DIR`, scrypt password auth, httpOnly cookie sessions, generated
 PWA icons, pass-through service worker.
@@ -27,11 +27,25 @@ app is ready. Sessions last 30 days.
   done), a rest timer that opens when you check a set off, per-exercise
   swaps, streak / this-week / volume stats, and the adaptation banner
   after each finished workout.
-- **Program** — the active program (split, rationale, progression
-  rule, day-by-day exercises), regenerate with an optional steer,
-  edit answers, start over.
+- **Eat** — daily calorie, protein, carb, and fat targets for body
+  recomposition (high protein). Protein is shown first. One tap logs
+  a meal from today's plan; Quick add logs a custom meal or snack.
+  Targets start from a simple default and rescale when a body weight
+  is logged, unless you typed your own. "Today" follows the phone's
+  timezone, same as workouts.
+- **Prep** — a weekly plan with 2–3 batch-prep mains plus grab-and-go
+  high-protein options. Log, swap, or edit a meal. Refresh uses the
+  existing model key when one is set, and the built-in week when it
+  is not. The grocery list is built from the plan, grouped by Protein,
+  Produce, Pantry, and Dairy & Grab-and-Go. Tap to check items, add
+  your own, or reset for a new week.
 - **Coach** — chat with quick-ask chips; coach suggestions that change
-  the next workout arrive with an **Apply** button.
+  the next workout arrive with an **Apply** button. When a model key
+  is set, the coach sees today's calories and protein, the meal plan,
+  and workouts, and talks about training and food together.
+- **More** — Program (split, rationale, progression, settings, start
+  over), History (completed sessions, PRs, adaptation log), and Sign
+  out.
 - **History** — completed sessions with volume and top sets, personal
   records (when imported), and the adaptation log.
 - **Settings** — the account's username and live AI brain (read-only),
@@ -82,11 +96,12 @@ answers from built-in rules and says so in the output itself:
 
 ## Data
 
-One file: `DATA_DIR/store.json` — profile, programs, workouts,
-adjustments, coach messages, PRs, and per-exercise history, mirroring
-the Space's tables. `DATA_DIR/users.json` / `sessions.json` hold the
+Per-account data lives in `DATA_DIR/stores.json`: profile, programs,
+workouts, adjustments, coach messages, PRs, per-exercise history, and
+nutrition (macro targets, daily food logs, the weekly meal plan, and
+the grocery list). `DATA_DIR/users.json` / `sessions.json` hold the
 password hash and sessions. Back up the `DATA_DIR` folder and you have
-everything.
+everything. No extra env vars are required for meal prep.
 
 ## Gravl import
 
@@ -165,7 +180,7 @@ A worked example lives in `tests/fixtures/sample-import.json`.
 ## Tests
 
 ```bash
-npm test        # tests/smoke.mjs — 62 checks, all green
+npm test        # smoke + deploy + bodyweight + mobile + nutrition
 ```
 
 Boots the real server on throwaway ports/data dirs and drives the
